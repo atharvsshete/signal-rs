@@ -28,6 +28,8 @@ use signal_core::{
 };
 use uuid::Uuid;
 
+pub mod backup;
+
 pub const DM_CHAT_PREFIX: &str = "sig-dm:";
 pub const GROUP_CHAT_PREFIX: &str = "sig-grp:";
 
@@ -123,6 +125,10 @@ pub enum PresageCommand {
         is_read: bool,
     },
     RefreshContactsAndGroups,
+    ImportBackupArchive {
+        archive_path: PathBuf,
+        backup_key_hex: String,
+    },
     Shutdown,
 }
 
@@ -268,6 +274,13 @@ impl PresageBridge {
 
     pub fn refresh_contacts_and_groups(&self) {
         let _ = self.cmd_tx.send(PresageCommand::RefreshContactsAndGroups);
+    }
+
+    pub fn import_backup_archive(&self, archive_path: PathBuf, backup_key_hex: String) {
+        let _ = self.cmd_tx.send(PresageCommand::ImportBackupArchive {
+            archive_path,
+            backup_key_hex,
+        });
     }
 
     pub fn drain_events(&self) -> Vec<PresageEvent> {
@@ -515,6 +528,67 @@ async fn worker_loop(
                             .await
                             {
                                 let _ = event_tx.send(PresageEvent::Delta(delta));
+                            }
+                        }
+                    }
+                    PresageCommand::ImportBackupArchive {
+                        archive_path,
+                        backup_key_hex,
+                    } => {
+                        let key_hex = backup_key_hex.trim();
+                        let key_bytes: [u8; 32] = match hex::decode(key_hex)
+                            .ok()
+                            .and_then(|bytes| bytes.try_into().ok())
+                        {
+                            Some(arr) => arr,
+                            None => {
+                                let _ = event_tx.send(PresageEvent::Error(
+                                    "Invalid backup key hex: expected 64 hex characters (32 bytes)"
+                                        .into(),
+                                ));
+                                continue;
+                            }
+                        };
+                        let archive_bytes = match std::fs::read(&archive_path) {
+                            Ok(bytes) => bytes,
+                            Err(err) => {
+                                let _ = event_tx.send(PresageEvent::Error(format!(
+                                    "Failed to read backup archive '{}': {err}",
+                                    archive_path.display()
+                                )));
+                                continue;
+                            }
+                        };
+                        let aci_str = manager
+                            .as_ref()
+                            .map(|m| m.registration_data().service_ids.aci.to_string())
+                            .or_else(|| status.lock().ok().and_then(|s| s.aci.clone()));
+                        let Some(aci_str) = aci_str else {
+                            let _ = event_tx.send(PresageEvent::Error(
+                                "Cannot import backup archive before linking a Signal account"
+                                    .into(),
+                            ));
+                            continue;
+                        };
+                        match backup::import_encrypted_transfer_archive(
+                            archive_bytes,
+                            key_bytes,
+                            &aci_str,
+                            cursor,
+                        )
+                        .await
+                        {
+                            Ok(delta) => {
+                                cursor = delta.next_cursor;
+                                let msg_count = delta.events.len();
+                                let chat_count = delta.chats.len();
+                                let _ = event_tx.send(PresageEvent::Delta(delta));
+                                let _ = event_tx.send(PresageEvent::Status(format!(
+                                    "Imported {msg_count} messages across {chat_count} chats from backup"
+                                )));
+                            }
+                            Err(err) => {
+                                let _ = event_tx.send(PresageEvent::Error(err));
                             }
                         }
                     }
