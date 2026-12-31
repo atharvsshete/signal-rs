@@ -11,9 +11,10 @@ use iced::widget::{
 use iced::{Alignment, Background, Color, Element, Font, Length, Subscription, Task, Theme};
 use signal_core::emoji::SkinTone;
 use signal_core::{
-    ActivePicker, AppController, AppPaths, Chat, EmojiCategory, LinkState, Message as CoreMessage,
-    MessageBody, NotificationEvent, PictureAttachment, QUICK_REACTIONS, Rgb, SyncStatus,
-    generate_sample_png, load_or_create_db_key,
+    ActivePicker, AmoledPalette, AppController, AppPaths, Chat, ChatColorPreset, ChatKind,
+    EmojiCategory, LinkPreview, LinkState, Message as CoreMessage, MessageBody, NotificationEvent,
+    PictureAttachment, QUICK_REACTIONS, Rgb, SafetyNumber, SyncStatus, generate_sample_png,
+    load_or_create_db_key,
 };
 use tempfile::TempDir;
 
@@ -23,6 +24,21 @@ const DISAPPEARING_TIMER_PRESETS: [Option<u64>; 4] = [None, Some(30), Some(300),
 use crate::theme::{
     amoled_iced_theme, amoled_input_style, pill_button_style, surface_container, to_iced_color,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarFilter {
+    All,
+    Unread,
+    Archived,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ChatMediaItems {
+    pub photos: Vec<String>,
+    pub files: Vec<String>,
+    pub voice_notes: Vec<String>,
+    pub links: Vec<LinkPreview>,
+}
 
 #[derive(Debug, Clone)]
 pub enum UiMessage {
@@ -50,9 +66,15 @@ pub enum UiMessage {
     CloseLightbox,
     ToggleStickerPicker,
     SelectStickerPack(String),
-    SendSticker { pack_id: String, sticker_id: String },
+    SendSticker {
+        pack_id: String,
+        sticker_id: String,
+    },
     OpenReactionPicker(String),
-    ToggleReaction { message_id: String, emoji: String },
+    ToggleReaction {
+        message_id: String,
+        emoji: String,
+    },
     CycleDisappearingTimer,
     ToggleReadReceipts,
     ReplyToMessage(String),
@@ -66,16 +88,79 @@ pub enum UiMessage {
     PickStickerPackJson,
     ImportStickerPackFromPath(PathBuf),
     BackgroundSyncTick,
+    SetSidebarFilter(SidebarFilter),
+    ToggleNewChatModal,
+    OpenNoteToSelf,
+    TogglePrefsModal,
+    NewDirectNameChanged(String),
+    NewDirectPhoneChanged(String),
+    CreateDirectChat,
+    NewGroupTitleChanged(String),
+    NewGroupMembersChanged(String),
+    CreateGroupChat,
+    ToggleInChatSearch,
+    InChatSearchChanged(String),
+    ToggleMediaDrawer,
+    ToggleInfoDrawer,
+    TogglePinChat(String),
+    ToggleMuteChat(String),
+    ToggleArchiveChat(String),
+    MarkChatUnread(String),
+    SelectChatColor(ChatColorPreset),
+    ToggleChatVerified,
+    ToggleBlockContact,
+    GroupRenameChanged(String),
+    RenameGroup,
+    GroupMemberNameChanged(String),
+    AddGroupMember,
+    RemoveGroupMember(String),
+    LeaveGroup,
+    TogglePollCreator,
+    PollQuestionChanged(String),
+    PollOptionsChanged(String),
+    TogglePollMultiple,
+    CreatePoll,
+    ToggleViewOnceMode,
+    StartForward(String),
+    CancelForward,
+    ForwardToChat(String),
+    PinMessage(String),
+    UnpinPinnedMessage,
+    OpenViewOnce(String),
+    VotePoll {
+        message_id: String,
+        option_index: usize,
+    },
+    ClosePoll(String),
 }
 
 pub struct SignalIcedApp {
     pub controller: AppController,
     _media_dir: Option<TempDir>,
     pub unread_only: bool,
+    pub sidebar_filter: SidebarFilter,
     pub show_link_panel: bool,
     pub selected_skin_tone: SkinTone,
     pub lightbox_picture: Option<PictureAttachment>,
     pub editing_message_id: Option<String>,
+    pub show_new_chat_modal: bool,
+    pub show_prefs_modal: bool,
+    pub show_info_drawer: bool,
+    pub show_media_drawer: bool,
+    pub show_in_chat_search: bool,
+    pub in_chat_search_query: String,
+    pub new_direct_name: String,
+    pub new_direct_phone: String,
+    pub new_group_title: String,
+    pub new_group_members: String,
+    pub group_rename_text: String,
+    pub group_member_name: String,
+    pub poll_creator_open: bool,
+    pub poll_question: String,
+    pub poll_options: String,
+    pub poll_allow_multiple: bool,
+    pub view_once_mode: bool,
+    pub forwarding_message_id: Option<String>,
 }
 
 impl SignalIcedApp {
@@ -90,10 +175,29 @@ impl SignalIcedApp {
                     controller,
                     _media_dir: None,
                     unread_only: false,
+                    sidebar_filter: SidebarFilter::All,
                     show_link_panel: false,
                     selected_skin_tone: SkinTone::Default,
                     lightbox_picture: None,
                     editing_message_id: None,
+                    show_new_chat_modal: false,
+                    show_prefs_modal: false,
+                    show_info_drawer: false,
+                    show_media_drawer: false,
+                    show_in_chat_search: false,
+                    in_chat_search_query: String::new(),
+                    new_direct_name: String::new(),
+                    new_direct_phone: String::new(),
+                    new_group_title: String::new(),
+                    new_group_members: String::new(),
+                    group_rename_text: String::new(),
+                    group_member_name: String::new(),
+                    poll_creator_open: false,
+                    poll_question: String::new(),
+                    poll_options: String::new(),
+                    poll_allow_multiple: false,
+                    view_once_mode: false,
+                    forwarding_message_id: None,
                 },
                 Task::none(),
             ),
@@ -116,10 +220,29 @@ impl SignalIcedApp {
                 controller,
                 _media_dir: Some(media_dir),
                 unread_only: false,
+                sidebar_filter: SidebarFilter::All,
                 show_link_panel: false,
                 selected_skin_tone: SkinTone::Default,
                 lightbox_picture: None,
                 editing_message_id: None,
+                show_new_chat_modal: false,
+                show_prefs_modal: false,
+                show_info_drawer: false,
+                show_media_drawer: false,
+                show_in_chat_search: false,
+                in_chat_search_query: String::new(),
+                new_direct_name: String::new(),
+                new_direct_phone: String::new(),
+                new_group_title: String::new(),
+                new_group_members: String::new(),
+                group_rename_text: String::new(),
+                group_member_name: String::new(),
+                poll_creator_open: false,
+                poll_question: String::new(),
+                poll_options: String::new(),
+                poll_allow_multiple: false,
+                view_once_mode: false,
+                forwarding_message_id: None,
             },
             Task::none(),
         )
@@ -170,15 +293,78 @@ impl SignalIcedApp {
 
     fn toggle_link_panel(&mut self) {
         self.show_link_panel = !self.show_link_panel;
+        if self.show_link_panel {
+            self.show_prefs_modal = true;
+        }
         if self.show_link_panel && matches!(self.controller.link_state, LinkState::Unlinked) {
             self.start_device_linking();
         }
     }
 
     fn attach_picture_path(&mut self, path: &Path) {
+        if self.view_once_mode {
+            let filename = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("view-once.png")
+                .to_string();
+            let result = std::fs::read(path)
+                .map_err(|err| err.to_string())
+                .and_then(|bytes| {
+                    self.controller
+                        .attach_view_once_picture_bytes(&bytes, filename)
+                        .map(|_| ())
+                        .map_err(|err| err.to_string())
+                });
+            self.view_once_mode = false;
+            if let Err(err) = result {
+                self.controller.status_banner = Some(err);
+            }
+            return;
+        }
         if let Err(err) = self.controller.attach_picture_file(path, None) {
             self.controller.status_banner = Some(err.to_string());
         }
+    }
+
+    pub fn outgoing_bubble_color(&self, chat_id: &str) -> Rgb {
+        self.controller.chat_bubble_color(chat_id)
+    }
+
+    pub fn all_media_items(&self) -> ChatMediaItems {
+        let mut items = ChatMediaItems::default();
+        for msg in self.controller.active_messages().unwrap_or_default() {
+            if msg.deleted {
+                continue;
+            }
+            match &msg.body {
+                MessageBody::Picture(pic) => {
+                    if pic.view_once {
+                        items.photos.push(format!("{} • View-Once", pic.filename));
+                    } else {
+                        items.photos.push(pic.filename.clone());
+                    }
+                }
+                MessageBody::File(file) => {
+                    items.files.push(format!(
+                        "{} • {}",
+                        file.filename,
+                        format_file_size(file.size_bytes)
+                    ));
+                }
+                MessageBody::VoiceNote(voice) => {
+                    items.voice_notes.push(format!(
+                        "Voice note • {}",
+                        format_duration(voice.duration_secs)
+                    ));
+                }
+                _ => {}
+            }
+            if let Some(preview) = &msg.link_preview {
+                items.links.push(preview.clone());
+            }
+        }
+        items
     }
 
     fn attach_file_path(&mut self, path: &Path) {
@@ -358,12 +544,21 @@ impl SignalIcedApp {
                 self.submit_composer();
             }
             UiMessage::AttachSamplePicture => {
-                if let Ok(bytes) = generate_sample_png(320, 180, (44, 107, 237))
-                    && let Err(err) =
+                if let Ok(bytes) = generate_sample_png(320, 180, (44, 107, 237)) {
+                    if self.view_once_mode {
+                        self.view_once_mode = false;
+                        if let Err(err) = self
+                            .controller
+                            .attach_view_once_picture_bytes(&bytes, "amoled-view-once.png")
+                        {
+                            self.controller.status_banner = Some(err.to_string());
+                        }
+                    } else if let Err(err) =
                         self.controller
                             .attach_picture_bytes(&bytes, "amoled-snapshot.png", None)
-                {
-                    self.controller.status_banner = Some(err.to_string());
+                    {
+                        self.controller.status_banner = Some(err.to_string());
+                    }
                 }
             }
             UiMessage::PickPictureFile => {
@@ -381,7 +576,12 @@ impl SignalIcedApp {
                 self.controller.clear_pending_picture();
             }
             UiMessage::ToggleUnreadFilter => {
-                self.unread_only = !self.unread_only;
+                if self.sidebar_filter == SidebarFilter::Unread {
+                    self.sidebar_filter = SidebarFilter::All;
+                } else {
+                    self.sidebar_filter = SidebarFilter::Unread;
+                }
+                self.unread_only = self.sidebar_filter == SidebarFilter::Unread;
             }
             UiMessage::SyncNow => {
                 self.sync_now();
@@ -502,8 +702,296 @@ impl SignalIcedApp {
             UiMessage::BackgroundSyncTick => {
                 self.run_background_sync_tick();
             }
+            UiMessage::SetSidebarFilter(filter) => {
+                self.sidebar_filter = filter;
+                self.unread_only = filter == SidebarFilter::Unread;
+            }
+            UiMessage::ToggleNewChatModal => {
+                self.show_new_chat_modal = !self.show_new_chat_modal;
+            }
+            UiMessage::OpenNoteToSelf => match self.controller.open_or_create_note_to_self() {
+                Ok(_) => {
+                    self.show_new_chat_modal = false;
+                    self.controller.status_banner = None;
+                }
+                Err(err) => self.controller.status_banner = Some(err.to_string()),
+            },
+            UiMessage::TogglePrefsModal => {
+                self.show_prefs_modal = !self.show_prefs_modal;
+            }
+            UiMessage::NewDirectNameChanged(value) => {
+                self.new_direct_name = value;
+            }
+            UiMessage::NewDirectPhoneChanged(value) => {
+                self.new_direct_phone = value;
+            }
+            UiMessage::CreateDirectChat => {
+                let name = self.new_direct_name.trim().to_string();
+                if name.is_empty() {
+                    self.controller.status_banner = Some("Contact name is required".into());
+                } else {
+                    let phone = Some(self.new_direct_phone.trim().to_string())
+                        .filter(|phone| !phone.is_empty());
+                    match self.controller.create_direct_chat(name, phone) {
+                        Ok(_) => {
+                            self.new_direct_name.clear();
+                            self.new_direct_phone.clear();
+                            self.show_new_chat_modal = false;
+                            self.controller.status_banner = None;
+                        }
+                        Err(err) => self.controller.status_banner = Some(err.to_string()),
+                    }
+                }
+            }
+            UiMessage::NewGroupTitleChanged(value) => {
+                self.new_group_title = value;
+            }
+            UiMessage::NewGroupMembersChanged(value) => {
+                self.new_group_members = value;
+            }
+            UiMessage::CreateGroupChat => {
+                let title = self.new_group_title.trim().to_string();
+                if title.is_empty() {
+                    self.controller.status_banner = Some("Group title is required".into());
+                } else {
+                    let members = self
+                        .new_group_members
+                        .split([',', '\n'])
+                        .map(str::trim)
+                        .filter(|member| !member.is_empty())
+                        .map(str::to_string)
+                        .collect::<Vec<_>>();
+                    match self.controller.create_group_chat(title, members) {
+                        Ok(_) => {
+                            self.new_group_title.clear();
+                            self.new_group_members.clear();
+                            self.show_new_chat_modal = false;
+                            self.controller.status_banner = None;
+                        }
+                        Err(err) => self.controller.status_banner = Some(err.to_string()),
+                    }
+                }
+            }
+            UiMessage::ToggleInChatSearch => {
+                self.show_in_chat_search = !self.show_in_chat_search;
+                if !self.show_in_chat_search {
+                    self.in_chat_search_query.clear();
+                }
+            }
+            UiMessage::InChatSearchChanged(value) => {
+                self.in_chat_search_query = value;
+            }
+            UiMessage::ToggleMediaDrawer => {
+                self.show_media_drawer = !self.show_media_drawer;
+            }
+            UiMessage::ToggleInfoDrawer => {
+                self.show_info_drawer = !self.show_info_drawer;
+            }
+            UiMessage::TogglePinChat(chat_id) => {
+                if let Err(err) = self.controller.toggle_pin_chat(&chat_id) {
+                    self.controller.status_banner = Some(err.to_string());
+                }
+            }
+            UiMessage::ToggleMuteChat(chat_id) => {
+                if let Err(err) = self.controller.toggle_mute_chat(&chat_id) {
+                    self.controller.status_banner = Some(err.to_string());
+                }
+            }
+            UiMessage::ToggleArchiveChat(chat_id) => {
+                if let Err(err) = self.controller.toggle_archive_chat(&chat_id) {
+                    self.controller.status_banner = Some(err.to_string());
+                }
+            }
+            UiMessage::MarkChatUnread(chat_id) => {
+                if let Err(err) = self.controller.mark_chat_unread(&chat_id) {
+                    self.controller.status_banner = Some(err.to_string());
+                }
+            }
+            UiMessage::SelectChatColor(preset) => {
+                if let Some(chat_id) = self.controller.active_chat_id.clone()
+                    && let Err(err) = self.controller.set_chat_bubble_color(&chat_id, preset)
+                {
+                    self.controller.status_banner = Some(err.to_string());
+                }
+            }
+            UiMessage::ToggleChatVerified => {
+                if let Some(chat_id) = self.controller.active_chat_id.clone() {
+                    let verified = self
+                        .controller
+                        .safety_number_for_chat(&chat_id)
+                        .map(|safety| safety.verified)
+                        .unwrap_or(false);
+                    if let Err(err) = self.controller.set_chat_verified(&chat_id, !verified) {
+                        self.controller.status_banner = Some(err.to_string());
+                    }
+                }
+            }
+            UiMessage::ToggleBlockContact => {
+                if let Some(peer_id) = self.active_direct_peer_id()
+                    && let Err(err) = self.controller.toggle_block_contact(&peer_id)
+                {
+                    self.controller.status_banner = Some(err.to_string());
+                }
+            }
+            UiMessage::GroupRenameChanged(value) => {
+                self.group_rename_text = value;
+            }
+            UiMessage::RenameGroup => {
+                if let Some(chat_id) = self.controller.active_chat_id.clone() {
+                    let title = self.group_rename_text.trim().to_string();
+                    match self.controller.rename_group(&chat_id, title) {
+                        Ok(_) => {
+                            self.group_rename_text.clear();
+                            self.controller.status_banner = None;
+                        }
+                        Err(err) => self.controller.status_banner = Some(err.to_string()),
+                    }
+                }
+            }
+            UiMessage::GroupMemberNameChanged(value) => {
+                self.group_member_name = value;
+            }
+            UiMessage::AddGroupMember => {
+                if let Some(chat_id) = self.controller.active_chat_id.clone() {
+                    let name = self.group_member_name.trim().to_string();
+                    if name.is_empty() {
+                        self.controller.status_banner = Some("Member name is required".into());
+                    } else {
+                        match self.controller.add_group_member(&chat_id, name) {
+                            Ok(_) => {
+                                self.group_member_name.clear();
+                                self.controller.status_banner = None;
+                            }
+                            Err(err) => self.controller.status_banner = Some(err.to_string()),
+                        }
+                    }
+                }
+            }
+            UiMessage::RemoveGroupMember(member_id) => {
+                if let Some(chat_id) = self.controller.active_chat_id.clone()
+                    && let Err(err) = self.controller.remove_group_member(&chat_id, &member_id)
+                {
+                    self.controller.status_banner = Some(err.to_string());
+                }
+            }
+            UiMessage::LeaveGroup => {
+                if let Some(chat_id) = self.controller.active_chat_id.clone()
+                    && let Err(err) = self.controller.leave_group(&chat_id)
+                {
+                    self.controller.status_banner = Some(err.to_string());
+                }
+            }
+            UiMessage::TogglePollCreator => {
+                self.poll_creator_open = !self.poll_creator_open;
+            }
+            UiMessage::PollQuestionChanged(value) => {
+                self.poll_question = value;
+            }
+            UiMessage::PollOptionsChanged(value) => {
+                self.poll_options = value;
+            }
+            UiMessage::TogglePollMultiple => {
+                self.poll_allow_multiple = !self.poll_allow_multiple;
+            }
+            UiMessage::CreatePoll => {
+                let question = self.poll_question.trim().to_string();
+                let options = self
+                    .poll_options
+                    .split([',', '\n'])
+                    .map(str::trim)
+                    .filter(|option| !option.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>();
+                if question.is_empty() {
+                    self.controller.status_banner = Some("Poll question is required".into());
+                } else {
+                    match self
+                        .controller
+                        .send_poll(question, options, self.poll_allow_multiple)
+                    {
+                        Ok(_) => {
+                            self.poll_question.clear();
+                            self.poll_options.clear();
+                            self.poll_allow_multiple = false;
+                            self.poll_creator_open = false;
+                            self.controller.status_banner = None;
+                        }
+                        Err(err) => self.controller.status_banner = Some(err.to_string()),
+                    }
+                }
+            }
+            UiMessage::ToggleViewOnceMode => {
+                self.view_once_mode = !self.view_once_mode;
+            }
+            UiMessage::StartForward(message_id) => {
+                self.forwarding_message_id = Some(message_id);
+            }
+            UiMessage::CancelForward => {
+                self.forwarding_message_id = None;
+            }
+            UiMessage::ForwardToChat(target_chat_id) => {
+                if let Some(message_id) = self.forwarding_message_id.take() {
+                    match self
+                        .controller
+                        .forward_message(&message_id, &target_chat_id)
+                    {
+                        Ok(_) => self.controller.status_banner = None,
+                        Err(err) => self.controller.status_banner = Some(err.to_string()),
+                    }
+                }
+            }
+            UiMessage::PinMessage(message_id) => {
+                if let Some(chat_id) = self.controller.active_chat_id.clone()
+                    && let Err(err) = self.controller.pin_message_in_chat(&chat_id, &message_id)
+                {
+                    self.controller.status_banner = Some(err.to_string());
+                }
+            }
+            UiMessage::UnpinPinnedMessage => {
+                if let Some(chat_id) = self.controller.active_chat_id.clone()
+                    && let Err(err) = self.controller.unpin_message_in_chat(&chat_id)
+                {
+                    self.controller.status_banner = Some(err.to_string());
+                }
+            }
+            UiMessage::OpenViewOnce(message_id) => {
+                match self.controller.open_view_once_media(&message_id) {
+                    Ok(Some(_bytes)) => {
+                        if let Ok(Some(msg)) = self.controller.store.get_message(&message_id)
+                            && let MessageBody::Picture(pic) = msg.body
+                        {
+                            self.lightbox_picture = Some(pic);
+                        }
+                    }
+                    Ok(None) => {
+                        self.controller.status_banner =
+                            Some("View-once photo already viewed".into());
+                    }
+                    Err(err) => self.controller.status_banner = Some(err.to_string()),
+                }
+            }
+            UiMessage::VotePoll {
+                message_id,
+                option_index,
+            } => {
+                if let Err(err) = self.controller.vote_poll(&message_id, option_index) {
+                    self.controller.status_banner = Some(err.to_string());
+                }
+            }
+            UiMessage::ClosePoll(message_id) => {
+                if let Err(err) = self.controller.close_poll(&message_id) {
+                    self.controller.status_banner = Some(err.to_string());
+                }
+            }
         }
         Task::none()
+    }
+
+    fn active_direct_peer_id(&self) -> Option<String> {
+        match self.controller.active_chat().ok().flatten()?.kind {
+            ChatKind::Direct { peer_id } => Some(peer_id),
+            ChatKind::Group { .. } => None,
+        }
     }
 
     pub fn view(&self) -> Element<'_, UiMessage> {
@@ -511,26 +999,38 @@ impl SignalIcedApp {
         let sidebar = self.view_sidebar();
         let main_pane = self.view_chat_pane();
 
-        let layout = row![sidebar, main_pane]
+        let mut layout_row = Row::new()
+            .push(sidebar)
+            .push(main_pane)
             .width(Length::Fill)
             .height(Length::Fill);
+        if self.show_info_drawer {
+            layout_row = layout_row.push(self.view_chat_info_drawer());
+        }
+        if self.show_media_drawer {
+            layout_row = layout_row.push(self.view_media_drawer());
+        }
 
-        let base: Element<'_, UiMessage> = container(layout)
+        let base: Element<'_, UiMessage> = container(layout_row)
             .width(Length::Fill)
             .height(Length::Fill)
             .style(move |_| surface_container(p.canvas, None, 0.0))
             .into();
 
+        let mut stack = Stack::new()
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .push(base);
         if let Some(picture) = &self.lightbox_picture {
-            Stack::new()
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .push(base)
-                .push(self.view_lightbox(picture))
-                .into()
-        } else {
-            base
+            stack = stack.push(self.view_lightbox(picture));
         }
+        if self.show_new_chat_modal {
+            stack = stack.push(self.view_new_chat_modal());
+        }
+        if self.show_prefs_modal {
+            stack = stack.push(self.view_prefs_modal());
+        }
+        stack.into()
     }
 
     fn view_lightbox(&self, picture: &PictureAttachment) -> Element<'_, UiMessage> {
@@ -655,107 +1155,34 @@ impl SignalIcedApp {
 
     fn view_sidebar(&self) -> Element<'_, UiMessage> {
         let p = self.controller.palette;
-        let unread_total = self.controller.total_unread_count().unwrap_or(0);
-        let link_summary = match &self.controller.link_state {
-            LinkState::Unlinked => "Unlinked".to_string(),
-            LinkState::PendingQr { .. } => "Linking…".to_string(),
-            LinkState::Linked { device_id, .. } => format!("Linked #{device_id}"),
-        };
-        let sync_summary = match &self.controller.sync_status {
-            SyncStatus::Idle => "Not synced yet".to_string(),
-            SyncStatus::Syncing => "Syncing…".to_string(),
-            SyncStatus::Synced { cursor, .. } => format!("Synced • cursor {cursor}"),
-            SyncStatus::Error(error) => format!("Sync failed: {error}"),
-        };
+        let archived_count = self.controller.archived_chats().unwrap_or_default().len();
 
         let header = row![
             text("signal-rs")
-                .size(20)
+                .size(18)
                 .color(to_iced_color(p.text_primary)),
             Space::new().width(Length::Fill),
-            button(text(if self.unread_only { "Unread" } else { "All" }).size(11))
-                .padding([3, 8])
-                .style(pill_button_style(
-                    if self.unread_only {
-                        p.accent_signal_blue
-                    } else {
-                        p.surface_3
-                    },
-                    p.accent_signal_blue_hover,
-                    if self.unread_only {
-                        p.text_on_accent
-                    } else {
-                        p.text_secondary
-                    },
-                    None,
-                    8.0,
-                ))
-                .on_press(UiMessage::ToggleUnreadFilter),
-            container(
-                text(if unread_total > 0 {
-                    format!("AMOLED • {unread_total}")
-                } else {
-                    "AMOLED".to_string()
-                })
-                .size(11)
-                .color(to_iced_color(p.text_on_accent))
-            )
-            .padding([3, 8])
-            .style(move |_| surface_container(p.accent_signal_blue, None, 10.0)),
+            compact_icon_button("+", UiMessage::ToggleNewChatModal, false, p),
+            compact_icon_button("📝", UiMessage::OpenNoteToSelf, false, p),
+            compact_icon_button("⚙", UiMessage::TogglePrefsModal, self.show_prefs_modal, p),
         ]
         .spacing(6)
         .align_y(Alignment::Center);
 
-        let sync_controls = container(
-            column![
-                row![
-                    text(format!("Device: {link_summary}"))
-                        .size(11)
-                        .color(to_iced_color(p.text_secondary)),
-                    Space::new().width(Length::Fill),
-                    text(format!("Sync: {sync_summary}"))
-                        .size(11)
-                        .color(to_iced_color(p.text_secondary)),
-                ]
-                .align_y(Alignment::Center),
-                row![
-                    button(text("Sync").size(12))
-                        .width(Length::Fill)
-                        .padding([5, 8])
-                        .style(pill_button_style(
-                            p.accent_signal_blue,
-                            p.accent_signal_blue_hover,
-                            p.text_on_accent,
-                            None,
-                            8.0,
-                        ))
-                        .on_press(UiMessage::SyncNow),
-                    button(
-                        text(if self.show_link_panel {
-                            "Close Link"
-                        } else {
-                            "Link"
-                        })
-                        .size(12)
-                    )
-                    .width(Length::Fill)
-                    .padding([5, 8])
-                    .style(pill_button_style(
-                        p.surface_3,
-                        p.surface_2,
-                        p.text_primary,
-                        Some(p.border_subtle),
-                        8.0,
-                    ))
-                    .on_press(UiMessage::ToggleLinkPanel),
-                ]
-                .spacing(6),
-            ]
-            .spacing(6),
-        )
-        .width(Length::Fill)
-        .padding(10)
-        .style(move |_| surface_container(p.surface_2, Some(p.border_subtle), 10.0));
+        let filter_tab = |label: String, filter: SidebarFilter| {
+            let active = self.sidebar_filter == filter;
+            chip_button(label, UiMessage::SetSidebarFilter(filter), active, p)
+        };
+        let filter_strip = row![
+            filter_tab("All".into(), SidebarFilter::All),
+            filter_tab("Unread".into(), SidebarFilter::Unread),
+            filter_tab(
+                format!("Archived ({archived_count})"),
+                SidebarFilter::Archived
+            ),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
 
         let search = text_input("Search messages (FTS5)...", &self.controller.search_query)
             .on_input(UiMessage::SearchChanged)
@@ -774,7 +1201,7 @@ impl SignalIcedApp {
                     );
                 } else {
                     for hit in self.controller.search_results.iter().filter(|hit| {
-                        !self.unread_only
+                        self.sidebar_filter != SidebarFilter::Unread
                             || self
                                 .controller
                                 .chats()
@@ -809,14 +1236,26 @@ impl SignalIcedApp {
                 }
                 scrollable(col).height(Length::Fill).into()
             } else {
-                let chats = self
-                    .controller
-                    .chats()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|chat| !self.unread_only || chat.unread_count > 0)
-                    .collect::<Vec<_>>();
+                let chats = match self.sidebar_filter {
+                    SidebarFilter::All => self.controller.active_chats().unwrap_or_default(),
+                    SidebarFilter::Unread => self
+                        .controller
+                        .active_chats()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|chat| chat.unread_count > 0)
+                        .collect(),
+                    SidebarFilter::Archived => self.controller.archived_chats().unwrap_or_default(),
+                };
                 let mut col = Column::new().spacing(6);
+                if chats.is_empty() {
+                    let empty = match self.sidebar_filter {
+                        SidebarFilter::Unread => "No unread chats",
+                        SidebarFilter::Archived => "No archived chats",
+                        SidebarFilter::All => "No conversations yet",
+                    };
+                    col = col.push(text(empty).size(13).color(to_iced_color(p.text_muted)));
+                }
                 for chat in chats {
                     col = col.push(self.view_chat_row(chat));
                 }
@@ -824,7 +1263,7 @@ impl SignalIcedApp {
             };
 
         container(
-            column![header, sync_controls, search, list_content]
+            column![header, filter_strip, search, list_content]
                 .spacing(10)
                 .height(Length::Fill),
         )
@@ -864,6 +1303,12 @@ impl SignalIcedApp {
             .push(Space::new().width(Length::Fill))
             .align_y(Alignment::Center);
 
+        if chat.pinned {
+            top_line = top_line.push(text("📌").size(11));
+        }
+        if chat.muted {
+            top_line = top_line.push(text("🔇").size(11));
+        }
         if chat.unread_count > 0 {
             top_line = top_line.push(
                 container(
@@ -876,13 +1321,22 @@ impl SignalIcedApp {
             );
         }
 
-        let subtitle = text(if chat.is_group() {
-            format!("Group • {preview}")
+        let draft = self.controller.draft_for_chat(&chat.id);
+        let subtitle: Element<'_, UiMessage> = if let Some(draft) = draft {
+            text(format!("Draft: {draft}"))
+                .size(12)
+                .color(to_iced_color(p.accent_signal_blue))
+                .into()
         } else {
-            preview
-        })
-        .size(12)
-        .color(to_iced_color(p.text_secondary));
+            text(if chat.is_group() {
+                format!("Group • {preview}")
+            } else {
+                preview
+            })
+            .size(12)
+            .color(to_iced_color(p.text_secondary))
+            .into()
+        };
 
         let row_body = row![
             avatar,
@@ -915,6 +1369,7 @@ impl SignalIcedApp {
     fn view_chat_pane(&self) -> Element<'_, UiMessage> {
         let p = self.controller.palette;
         let active_chat = self.controller.active_chat().ok().flatten();
+        let active_chat_id = self.controller.active_chat_id.clone();
 
         let header_content: Element<'_, UiMessage> = match active_chat {
             Some(chat) => {
@@ -960,33 +1415,6 @@ impl SignalIcedApp {
                     ))
                     .on_press(UiMessage::CycleDisappearingTimer);
 
-                let receipts_enabled = self.controller.read_receipts_enabled;
-                let receipts_btn = button(
-                    text(if receipts_enabled {
-                        "✓✓ On"
-                    } else {
-                        "✓✓ Off"
-                    })
-                    .size(11),
-                )
-                .padding([3, 8])
-                .style(pill_button_style(
-                    if receipts_enabled {
-                        p.surface_3
-                    } else {
-                        p.surface_2
-                    },
-                    p.accent_signal_blue,
-                    if receipts_enabled {
-                        p.accent_signal_blue
-                    } else {
-                        p.text_secondary
-                    },
-                    Some(p.border_subtle),
-                    10.0,
-                ))
-                .on_press(UiMessage::ToggleReadReceipts);
-
                 row![
                     column![
                         text(chat.title)
@@ -997,7 +1425,19 @@ impl SignalIcedApp {
                     .spacing(2),
                     Space::new().width(Length::Fill),
                     timer_btn,
-                    receipts_btn,
+                    compact_icon_button(
+                        "🔍",
+                        UiMessage::ToggleInChatSearch,
+                        self.show_in_chat_search,
+                        p
+                    ),
+                    compact_icon_button(
+                        "🖼",
+                        UiMessage::ToggleMediaDrawer,
+                        self.show_media_drawer,
+                        p
+                    ),
+                    compact_icon_button("ℹ", UiMessage::ToggleInfoDrawer, self.show_info_drawer, p),
                     text("🔒 E2EE")
                         .size(12)
                         .color(to_iced_color(p.accent_signal_blue)),
@@ -1017,14 +1457,99 @@ impl SignalIcedApp {
             .padding([12, 18])
             .style(move |_| surface_container(p.surface_1, Some(p.border_subtle), 0.0));
 
+        let mut pane = Column::new().push(header);
+
+        if let Some(chat_id) = active_chat_id.as_deref() {
+            let pinned = self.controller.pinned_message(chat_id).ok().flatten();
+            if let Some(pinned) = pinned {
+                let preview = pinned.body.preview_text();
+                let preview: String = preview.chars().take(100).collect();
+                let banner_row = row![
+                    text("📌").size(12),
+                    column![
+                        text("Pinned message")
+                            .size(10)
+                            .color(to_iced_color(p.accent_signal_blue)),
+                        text(format!("{}: {}", pinned.sender_name, preview))
+                            .size(12)
+                            .color(to_iced_color(p.text_primary)),
+                    ]
+                    .spacing(1)
+                    .width(Length::Fill),
+                    button(text("✕").size(11))
+                        .padding([3, 7])
+                        .style(pill_button_style(
+                            p.surface_3,
+                            p.danger,
+                            p.text_primary,
+                            None,
+                            8.0,
+                        ))
+                        .on_press(UiMessage::UnpinPinnedMessage),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+                pane = pane.push(
+                    container(banner_row)
+                        .width(Length::Fill)
+                        .padding([6, 16])
+                        .style(move |_| surface_container(p.surface_2, Some(p.border_subtle), 0.0)),
+                );
+            }
+        }
+
+        if self.show_in_chat_search {
+            let search_strip = row![
+                text_input("Search in this chat...", &self.in_chat_search_query)
+                    .on_input(UiMessage::InChatSearchChanged)
+                    .padding(8)
+                    .size(12)
+                    .style(amoled_input_style(p)),
+                button(text("✕").size(11))
+                    .padding([5, 9])
+                    .style(pill_button_style(
+                        p.surface_3,
+                        p.danger,
+                        p.text_primary,
+                        None,
+                        8.0,
+                    ))
+                    .on_press(UiMessage::ToggleInChatSearch),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            pane = pane.push(
+                container(search_strip)
+                    .width(Length::Fill)
+                    .padding([8, 16])
+                    .style(move |_| surface_container(p.surface_1, Some(p.border_subtle), 0.0)),
+            );
+        }
+
+        let query = self.in_chat_search_query.trim().to_lowercase();
         let messages = self.controller.active_messages().unwrap_or_default();
         let mut feed = Column::new().spacing(12).padding([16, 20]);
+        let mut shown = 0usize;
         for msg in messages {
+            if !query.is_empty() {
+                let haystack =
+                    format!("{} {}", msg.sender_name, msg.body.searchable_text()).to_lowercase();
+                if !haystack.contains(&query) {
+                    continue;
+                }
+            }
+            shown += 1;
             feed = feed.push(self.view_message_bubble(msg));
+        }
+        if shown == 0 && !query.is_empty() {
+            feed = feed.push(
+                text("No matching messages in this chat")
+                    .size(13)
+                    .color(to_iced_color(p.text_muted)),
+            );
         }
         let feed_scroll = scrollable(feed).width(Length::Fill).height(Length::Fill);
 
-        let mut pane = Column::new().push(header);
         if self.show_link_panel {
             pane = pane.push(self.view_link_panel());
         }
@@ -1116,42 +1641,87 @@ impl SignalIcedApp {
                     .color(to_iced_color(text_fg))
                     .into(),
                 MessageBody::Picture(pic) => {
-                    let mut col = Column::new().spacing(6);
-                    if let Ok(bytes) = self.controller.media.read_bytes(&pic.hash, pic.format) {
-                        let handle = image::Handle::from_bytes(bytes);
-                        col = col.push(
-                            button(
-                                image(handle)
-                                    .width(Length::Fixed(240.0))
-                                    .height(Length::Fixed(135.0)),
-                            )
-                            .padding(0)
+                    if pic.view_once {
+                        if pic.viewed_at_ms.is_some() {
+                            let mut col = column![
+                                text("1️⃣ View-Once Photo • Viewed")
+                                    .size(13)
+                                    .color(to_iced_color(sub_fg))
+                                    .font(Font {
+                                        style: iced::font::Style::Italic,
+                                        ..Font::DEFAULT
+                                    }),
+                            ]
+                            .spacing(4);
+                            if let Some(caption) = &pic.caption {
+                                col = col.push(
+                                    text(caption.clone()).size(13).color(to_iced_color(text_fg)),
+                                );
+                            }
+                            col.into()
+                        } else {
+                            let view_btn = button(text("1️⃣ View-Once Photo").size(13).color(
+                                to_iced_color(if msg.is_outgoing {
+                                    p.text_on_accent
+                                } else {
+                                    p.accent_signal_blue
+                                }),
+                            ))
+                            .padding([8, 12])
                             .style(pill_button_style(
-                                p.surface_1,
+                                p.surface_2,
                                 p.surface_3,
                                 p.text_primary,
                                 Some(p.border_subtle),
-                                8.0,
+                                10.0,
                             ))
-                            .on_press(UiMessage::OpenLightbox(pic.clone())),
+                            .on_press(UiMessage::OpenViewOnce(msg_id.clone()));
+                            let mut col = column![view_btn].spacing(4);
+                            if let Some(caption) = &pic.caption {
+                                col = col.push(
+                                    text(caption.clone()).size(13).color(to_iced_color(text_fg)),
+                                );
+                            }
+                            col.into()
+                        }
+                    } else {
+                        let mut col = Column::new().spacing(6);
+                        if let Ok(bytes) = self.controller.media.read_bytes(&pic.hash, pic.format) {
+                            let handle = image::Handle::from_bytes(bytes);
+                            col = col.push(
+                                button(
+                                    image(handle)
+                                        .width(Length::Fixed(240.0))
+                                        .height(Length::Fixed(135.0)),
+                                )
+                                .padding(0)
+                                .style(pill_button_style(
+                                    p.surface_1,
+                                    p.surface_3,
+                                    p.text_primary,
+                                    Some(p.border_subtle),
+                                    8.0,
+                                ))
+                                .on_press(UiMessage::OpenLightbox(pic.clone())),
+                            );
+                        }
+                        if let Some(caption) = &pic.caption {
+                            col = col
+                                .push(text(caption.clone()).size(13).color(to_iced_color(text_fg)));
+                        }
+                        col = col.push(
+                            text(format!(
+                                "{} • {}×{} {}",
+                                pic.filename,
+                                pic.width,
+                                pic.height,
+                                pic.format.display_name()
+                            ))
+                            .size(11)
+                            .color(to_iced_color(sub_fg)),
                         );
+                        col.into()
                     }
-                    if let Some(caption) = &pic.caption {
-                        col =
-                            col.push(text(caption.clone()).size(13).color(to_iced_color(text_fg)));
-                    }
-                    col = col.push(
-                        text(format!(
-                            "{} • {}×{} {}",
-                            pic.filename,
-                            pic.width,
-                            pic.height,
-                            pic.format.display_name()
-                        ))
-                        .size(11)
-                        .color(to_iced_color(sub_fg)),
-                    );
-                    col.into()
                 }
                 MessageBody::Sticker(sticker) => {
                     let accent = Rgb::from_hex(&sticker.accent_hex).unwrap_or(p.accent_signal_blue);
@@ -1259,17 +1829,53 @@ impl SignalIcedApp {
                         format!("📊 {}", poll.question)
                     };
                     let mut col =
-                        column![text(title).size(13).color(to_iced_color(text_fg))].spacing(3);
-                    for option in &poll.options {
+                        column![text(title).size(13).color(to_iced_color(text_fg))].spacing(5);
+                    let self_id = &self.controller.self_contact.id;
+                    for (index, option) in poll.options.iter().enumerate() {
+                        let voted = option.voter_ids.iter().any(|voter| voter == self_id);
+                        let label = format!(
+                            "{}{} — {} vote{}",
+                            if voted { "✓ " } else { "" },
+                            option.text,
+                            option.voter_ids.len(),
+                            if option.voter_ids.len() == 1 { "" } else { "s" }
+                        );
+                        let option_btn = button(text(label).size(12).color(to_iced_color(text_fg)))
+                            .width(Length::Fill)
+                            .padding([6, 8])
+                            .style(pill_button_style(
+                                p.surface_2,
+                                p.surface_3,
+                                p.text_primary,
+                                Some(if voted {
+                                    p.accent_signal_blue
+                                } else {
+                                    p.border_subtle
+                                }),
+                                8.0,
+                            ));
+                        let option_btn = if poll.closed {
+                            option_btn
+                        } else {
+                            option_btn.on_press(UiMessage::VotePoll {
+                                message_id: msg_id.clone(),
+                                option_index: index,
+                            })
+                        };
+                        col = col.push(option_btn);
+                    }
+                    if !poll.closed {
                         col = col.push(
-                            text(format!(
-                                "{} — {} vote{}",
-                                option.text,
-                                option.voter_ids.len(),
-                                if option.voter_ids.len() == 1 { "" } else { "s" }
-                            ))
-                            .size(12)
-                            .color(to_iced_color(sub_fg)),
+                            button(text("Close Poll").size(11))
+                                .padding([4, 8])
+                                .style(pill_button_style(
+                                    p.surface_3,
+                                    p.danger,
+                                    p.text_primary,
+                                    Some(p.border_subtle),
+                                    8.0,
+                                ))
+                                .on_press(UiMessage::ClosePoll(msg_id.clone())),
                         );
                     }
                     col.into()
@@ -1283,6 +1889,31 @@ impl SignalIcedApp {
                 text(msg.sender_name.clone())
                     .size(11)
                     .color(to_iced_color(p.accent_signal_blue)),
+            );
+        }
+        if msg.forwarded && !msg.deleted {
+            bubble_col = bubble_col.push(text("↪ Forwarded").size(10).color(to_iced_color(sub_fg)));
+        }
+        if let Some(preview) = &msg.link_preview
+            && !msg.deleted
+        {
+            let link_card = column![
+                text(preview.domain.clone())
+                    .size(10)
+                    .color(to_iced_color(p.accent_signal_blue)),
+                text(preview.title.clone())
+                    .size(12)
+                    .color(to_iced_color(p.text_primary)),
+                text(preview.url.clone())
+                    .size(10)
+                    .color(to_iced_color(p.text_muted)),
+            ]
+            .spacing(2);
+            bubble_col = bubble_col.push(
+                container(link_card)
+                    .width(Length::Fill)
+                    .padding([6, 8])
+                    .style(move |_| surface_container(p.surface_2, Some(p.border_subtle), 8.0)),
             );
         }
         if let Some(reply) = &msg.reply_to
@@ -1335,7 +1966,11 @@ impl SignalIcedApp {
         let bubble_bg = if matches!(&msg.body, MessageBody::Sticker(_)) {
             p.canvas
         } else if msg.is_outgoing {
-            p.bubble_outgoing
+            self.controller
+                .active_chat_id
+                .as_deref()
+                .map(|chat_id| self.outgoing_bubble_color(chat_id))
+                .unwrap_or(p.bubble_outgoing)
         } else {
             p.bubble_incoming
         };
@@ -1405,6 +2040,30 @@ impl SignalIcedApp {
                     ))
                     .on_press(UiMessage::ReplyToMessage(msg_id.clone())),
             );
+            reaction_row = reaction_row.push(
+                button(text("↪").size(11))
+                    .padding([2, 7])
+                    .style(pill_button_style(
+                        p.surface_1,
+                        p.surface_3,
+                        p.text_secondary,
+                        Some(p.border_subtle),
+                        10.0,
+                    ))
+                    .on_press(UiMessage::StartForward(msg_id.clone())),
+            );
+            reaction_row = reaction_row.push(
+                button(text("📌").size(11))
+                    .padding([2, 7])
+                    .style(pill_button_style(
+                        p.surface_1,
+                        p.surface_3,
+                        p.text_secondary,
+                        Some(p.border_subtle),
+                        10.0,
+                    ))
+                    .on_press(UiMessage::PinMessage(msg_id.clone())),
+            );
             if msg.is_outgoing && matches!(&msg.body, MessageBody::Text(_)) {
                 reaction_row = reaction_row.push(
                     button(text("✎").size(11))
@@ -1454,6 +2113,46 @@ impl SignalIcedApp {
                     );
                 }
                 stack = stack.push(quick_bar);
+            }
+
+            if self.forwarding_message_id.as_deref() == Some(msg_id.as_str()) {
+                let mut picker_col = Column::new().spacing(4).push(
+                    text("Forward to...")
+                        .size(11)
+                        .color(to_iced_color(p.accent_signal_blue)),
+                );
+                let mut picker_row = Row::new().spacing(6).align_y(Alignment::Center);
+                for chat in self.controller.chats().unwrap_or_default() {
+                    picker_row = picker_row.push(
+                        button(text(chat.title.clone()).size(11))
+                            .padding([4, 8])
+                            .style(pill_button_style(
+                                p.surface_2,
+                                p.accent_signal_blue,
+                                p.text_primary,
+                                Some(p.border_subtle),
+                                8.0,
+                            ))
+                            .on_press(UiMessage::ForwardToChat(chat.id)),
+                    );
+                }
+                picker_row = picker_row.push(
+                    button(text("Cancel").size(11))
+                        .padding([4, 8])
+                        .style(pill_button_style(
+                            p.surface_2,
+                            p.surface_3,
+                            p.text_secondary,
+                            Some(p.border_subtle),
+                            8.0,
+                        ))
+                        .on_press(UiMessage::CancelForward),
+                );
+                picker_col = picker_col.push(picker_row);
+                stack =
+                    stack.push(container(picker_col).padding([6, 8]).style(move |_| {
+                        surface_container(p.surface_1, Some(p.border_subtle), 8.0)
+                    }));
             }
         }
 
@@ -1884,13 +2583,47 @@ impl SignalIcedApp {
         let pic_btn = button(text("📷").size(16))
             .padding([8, 10])
             .style(pill_button_style(
-                p.surface_3,
+                if self.view_once_mode {
+                    p.accent_signal_blue
+                } else {
+                    p.surface_3
+                },
                 p.accent_signal_blue,
                 p.text_primary,
                 None,
                 10.0,
             ))
             .on_press(UiMessage::PickPictureFile);
+
+        let view_once_btn = button(text("1️⃣").size(16))
+            .padding([8, 10])
+            .style(pill_button_style(
+                if self.view_once_mode {
+                    p.accent_signal_blue
+                } else {
+                    p.surface_3
+                },
+                p.accent_signal_blue_hover,
+                p.text_primary,
+                None,
+                10.0,
+            ))
+            .on_press(UiMessage::ToggleViewOnceMode);
+
+        let poll_btn = button(text("📊").size(16))
+            .padding([8, 10])
+            .style(pill_button_style(
+                if self.poll_creator_open {
+                    p.accent_signal_blue
+                } else {
+                    p.surface_3
+                },
+                p.accent_signal_blue_hover,
+                p.text_primary,
+                None,
+                10.0,
+            ))
+            .on_press(UiMessage::TogglePollCreator);
 
         let voice_btn = button(text("🎤").size(16))
             .padding([8, 10])
@@ -2029,13 +2762,82 @@ impl SignalIcedApp {
             );
         }
 
+        if self.poll_creator_open {
+            let poll_panel = column![
+                row![
+                    text("📊 Create Poll")
+                        .size(12)
+                        .color(to_iced_color(p.accent_signal_blue)),
+                    Space::new().width(Length::Fill),
+                    button(text("Close").size(11))
+                        .padding([3, 8])
+                        .style(pill_button_style(
+                            p.surface_3,
+                            p.surface_2,
+                            p.text_primary,
+                            Some(p.border_subtle),
+                            8.0,
+                        ))
+                        .on_press(UiMessage::TogglePollCreator),
+                ]
+                .align_y(Alignment::Center),
+                text_input("Poll question...", &self.poll_question)
+                    .on_input(UiMessage::PollQuestionChanged)
+                    .padding(8)
+                    .size(12)
+                    .style(amoled_input_style(p)),
+                text_input(
+                    "Options (comma or newline separated)...",
+                    &self.poll_options
+                )
+                .on_input(UiMessage::PollOptionsChanged)
+                .padding(8)
+                .size(12)
+                .style(amoled_input_style(p)),
+                row![
+                    chip_button(
+                        if self.poll_allow_multiple {
+                            "Allow multiple ✓"
+                        } else {
+                            "Allow multiple"
+                        },
+                        UiMessage::TogglePollMultiple,
+                        self.poll_allow_multiple,
+                        p
+                    ),
+                    Space::new().width(Length::Fill),
+                    button(text("Send Poll").size(12))
+                        .padding([6, 12])
+                        .style(pill_button_style(
+                            p.accent_signal_blue,
+                            p.accent_signal_blue_hover,
+                            p.text_on_accent,
+                            None,
+                            8.0,
+                        ))
+                        .on_press(UiMessage::CreatePoll),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(6);
+            composer = composer.push(
+                container(poll_panel)
+                    .width(Length::Fill)
+                    .padding(10)
+                    .style(move |_| surface_container(p.surface_1, Some(p.border_subtle), 8.0)),
+            );
+        }
+
         composer = composer.push(
             row![
                 attach_btn,
                 pic_btn,
+                view_once_btn,
                 voice_btn,
                 emoji_btn,
                 sticker_btn,
+                poll_btn,
                 input,
                 send_btn
             ]
@@ -2049,6 +2851,678 @@ impl SignalIcedApp {
             .style(move |_| surface_container(p.surface_2, Some(p.border_subtle), 0.0))
             .into()
     }
+
+    fn view_chat_info_drawer(&self) -> Element<'_, UiMessage> {
+        let p = self.controller.palette;
+        let Some(chat) = self.controller.active_chat().ok().flatten() else {
+            return container(
+                text("No active chat")
+                    .size(12)
+                    .color(to_iced_color(p.text_muted)),
+            )
+            .width(Length::Fixed(320.0))
+            .height(Length::Fill)
+            .padding(14)
+            .style(move |_| surface_container(p.surface_1, Some(p.border_subtle), 0.0))
+            .into();
+        };
+        let chat_id = chat.id.clone();
+        let mut content = Column::new().spacing(12);
+        content = content.push(
+            row![
+                text("Chat Info")
+                    .size(15)
+                    .color(to_iced_color(p.text_primary)),
+                Space::new().width(Length::Fill),
+                compact_icon_button("✕", UiMessage::ToggleInfoDrawer, false, p),
+            ]
+            .align_y(Alignment::Center),
+        );
+
+        content = content.push(
+            row![
+                chip_button(
+                    if chat.pinned {
+                        "📌 Unpin"
+                    } else {
+                        "📌 Pin"
+                    },
+                    UiMessage::TogglePinChat(chat_id.clone()),
+                    chat.pinned,
+                    p
+                ),
+                chip_button(
+                    if chat.muted {
+                        "🔇 Unmute"
+                    } else {
+                        "🔇 Mute"
+                    },
+                    UiMessage::ToggleMuteChat(chat_id.clone()),
+                    chat.muted,
+                    p
+                ),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        );
+        content = content.push(
+            row![
+                chip_button(
+                    if chat.archived {
+                        "Unarchive"
+                    } else {
+                        "Archive"
+                    },
+                    UiMessage::ToggleArchiveChat(chat_id.clone()),
+                    chat.archived,
+                    p
+                ),
+                chip_button(
+                    "Mark Unread",
+                    UiMessage::MarkChatUnread(chat_id.clone()),
+                    false,
+                    p
+                ),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        );
+
+        // Safety number (60 digits = 12 groups of 5) and verification toggle.
+        if let Ok(safety) = self.controller.safety_number_for_chat(&chat_id) {
+            content = content.push(self.safety_number_section(&safety));
+        }
+
+        // Per-chat Signal bubble color swatches.
+        content = content.push(
+            text("Bubble Color")
+                .size(12)
+                .color(to_iced_color(p.text_secondary)),
+        );
+        let current_color = self.controller.chat_bubble_color(&chat_id);
+        for chunk in ChatColorPreset::ALL.chunks(4) {
+            let mut swatch_row = Row::new().spacing(5).align_y(Alignment::Center);
+            for preset in chunk {
+                let rgb = preset.rgb();
+                let active = current_color == rgb;
+                swatch_row = swatch_row.push(
+                    button(text(preset.label()).size(10))
+                        .padding([5, 7])
+                        .style(pill_button_style(
+                            rgb,
+                            rgb,
+                            p.text_on_accent,
+                            Some(if active {
+                                p.text_primary
+                            } else {
+                                p.border_subtle
+                            }),
+                            8.0,
+                        ))
+                        .on_press(UiMessage::SelectChatColor(*preset)),
+                );
+            }
+            content = content.push(swatch_row);
+        }
+
+        if let ChatKind::Direct { peer_id } = &chat.kind {
+            let blocked = self.controller.is_contact_blocked(peer_id);
+            content = content.push(
+                text("Privacy")
+                    .size(12)
+                    .color(to_iced_color(p.text_secondary)),
+            );
+            content = content.push(
+                button(
+                    text(if blocked {
+                        "Unblock Contact"
+                    } else {
+                        "Block Contact"
+                    })
+                    .size(12),
+                )
+                .padding([6, 12])
+                .style(pill_button_style(
+                    if blocked { p.surface_3 } else { p.surface_2 },
+                    p.danger,
+                    if blocked { p.text_primary } else { p.danger },
+                    Some(p.border_subtle),
+                    8.0,
+                ))
+                .on_press(UiMessage::ToggleBlockContact),
+            );
+        }
+
+        if let ChatKind::Group { member_ids } = &chat.kind {
+            content = content.push(
+                text("Group Management")
+                    .size(12)
+                    .color(to_iced_color(p.text_secondary)),
+            );
+            let rename_row = row![
+                text_input("New group title...", &self.group_rename_text)
+                    .on_input(UiMessage::GroupRenameChanged)
+                    .on_submit(UiMessage::RenameGroup)
+                    .padding(7)
+                    .size(12)
+                    .style(amoled_input_style(p)),
+                chip_button("Rename", UiMessage::RenameGroup, false, p),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+            content = content.push(rename_row);
+
+            content = content.push(
+                text(format!("Members ({})", member_ids.len()))
+                    .size(11)
+                    .color(to_iced_color(p.text_muted)),
+            );
+            for member_id in member_ids {
+                let name = self
+                    .controller
+                    .store
+                    .get_contact(member_id)
+                    .ok()
+                    .flatten()
+                    .map(|contact| contact.name)
+                    .unwrap_or_else(|| member_id.clone());
+                let is_self = member_id == &self.controller.self_contact.id;
+                let mut member_row = Row::new()
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                    .push(
+                        text(if is_self {
+                            format!("{name} (you)")
+                        } else {
+                            name
+                        })
+                        .size(12)
+                        .color(to_iced_color(p.text_primary)),
+                    )
+                    .push(Space::new().width(Length::Fill));
+                if !is_self {
+                    member_row = member_row.push(
+                        button(text("Remove").size(10))
+                            .padding([3, 7])
+                            .style(pill_button_style(
+                                p.surface_3,
+                                p.surface_2,
+                                p.danger,
+                                Some(p.border_subtle),
+                                6.0,
+                            ))
+                            .on_press(UiMessage::RemoveGroupMember(member_id.clone())),
+                    );
+                }
+                content = content.push(member_row);
+            }
+
+            let add_row = row![
+                text_input("Add member name...", &self.group_member_name)
+                    .on_input(UiMessage::GroupMemberNameChanged)
+                    .on_submit(UiMessage::AddGroupMember)
+                    .padding(7)
+                    .size(12)
+                    .style(amoled_input_style(p)),
+                chip_button("Add", UiMessage::AddGroupMember, false, p),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+            content = content.push(add_row);
+
+            content = content.push(
+                button(text("Leave Group").size(12))
+                    .padding([6, 12])
+                    .style(pill_button_style(
+                        p.surface_3,
+                        p.surface_2,
+                        p.danger,
+                        Some(p.border_subtle),
+                        8.0,
+                    ))
+                    .on_press(UiMessage::LeaveGroup),
+            );
+        }
+
+        container(scrollable(content).height(Length::Fill))
+            .width(Length::Fixed(320.0))
+            .height(Length::Fill)
+            .padding(14)
+            .style(move |_| surface_container(p.surface_1, Some(p.border_subtle), 0.0))
+            .into()
+    }
+
+    fn safety_number_section(&self, safety: &SafetyNumber) -> Element<'_, UiMessage> {
+        let p = self.controller.palette;
+        let mut section = Column::new().spacing(6).push(
+            row![
+                text("Safety Number")
+                    .size(12)
+                    .color(to_iced_color(p.text_secondary)),
+                Space::new().width(Length::Fill),
+                text(if safety.verified {
+                    "✓ Verified"
+                } else {
+                    "Not verified"
+                })
+                .size(11)
+                .color(to_iced_color(if safety.verified {
+                    p.success
+                } else {
+                    p.text_muted
+                })),
+            ]
+            .align_y(Alignment::Center),
+        );
+        for chunk in safety.groups.chunks(4) {
+            let mut grid_row = Row::new().spacing(6);
+            for group in chunk {
+                grid_row = grid_row.push(
+                    container(
+                        text(group.clone())
+                            .size(13)
+                            .font(Font::MONOSPACE)
+                            .color(to_iced_color(p.text_primary)),
+                    )
+                    .padding([4, 8])
+                    .style(move |_| surface_container(p.surface_2, Some(p.border_subtle), 6.0)),
+                );
+            }
+            section = section.push(grid_row);
+        }
+        section = section.push(
+            button(
+                text(if safety.verified {
+                    "Unverify"
+                } else {
+                    "Verify Safety Number"
+                })
+                .size(12),
+            )
+            .padding([6, 12])
+            .style(pill_button_style(
+                if safety.verified {
+                    p.surface_3
+                } else {
+                    p.accent_signal_blue
+                },
+                if safety.verified {
+                    p.surface_2
+                } else {
+                    p.accent_signal_blue_hover
+                },
+                if safety.verified {
+                    p.text_primary
+                } else {
+                    p.text_on_accent
+                },
+                None,
+                8.0,
+            ))
+            .on_press(UiMessage::ToggleChatVerified),
+        );
+        section.into()
+    }
+
+    fn view_media_drawer(&self) -> Element<'_, UiMessage> {
+        let p = self.controller.palette;
+        let items = self.all_media_items();
+        let mut content = Column::new().spacing(12);
+        content = content.push(
+            row![
+                text("All Media")
+                    .size(15)
+                    .color(to_iced_color(p.text_primary)),
+                Space::new().width(Length::Fill),
+                compact_icon_button("✕", UiMessage::ToggleMediaDrawer, false, p),
+            ]
+            .align_y(Alignment::Center),
+        );
+
+        content = media_section(content, "Photos", items.photos, p);
+        content = media_section(content, "Files", items.files, p);
+        content = media_section(content, "Voice Notes", items.voice_notes, p);
+        let links = items
+            .links
+            .iter()
+            .map(|preview| format!("{} • {} — {}", preview.domain, preview.title, preview.url))
+            .collect::<Vec<_>>();
+        content = media_section(content, "Links", links, p);
+
+        container(scrollable(content).height(Length::Fill))
+            .width(Length::Fixed(320.0))
+            .height(Length::Fill)
+            .padding(14)
+            .style(move |_| surface_container(p.surface_1, Some(p.border_subtle), 0.0))
+            .into()
+    }
+
+    fn view_new_chat_modal(&self) -> Element<'_, UiMessage> {
+        let p = self.controller.palette;
+        let direct_section = column![
+            text("New Direct Chat")
+                .size(13)
+                .color(to_iced_color(p.accent_signal_blue)),
+            text_input("Contact name...", &self.new_direct_name)
+                .on_input(UiMessage::NewDirectNameChanged)
+                .padding(9)
+                .size(13)
+                .style(amoled_input_style(p)),
+            text_input("Phone (optional)...", &self.new_direct_phone)
+                .on_input(UiMessage::NewDirectPhoneChanged)
+                .padding(9)
+                .size(13)
+                .style(amoled_input_style(p)),
+            button(text("Create Direct Chat").size(12))
+                .padding([7, 14])
+                .style(pill_button_style(
+                    p.accent_signal_blue,
+                    p.accent_signal_blue_hover,
+                    p.text_on_accent,
+                    None,
+                    8.0,
+                ))
+                .on_press(UiMessage::CreateDirectChat),
+        ]
+        .spacing(8);
+
+        let group_section = column![
+            text("New Group Chat")
+                .size(13)
+                .color(to_iced_color(p.accent_signal_blue)),
+            text_input("Group title...", &self.new_group_title)
+                .on_input(UiMessage::NewGroupTitleChanged)
+                .padding(9)
+                .size(13)
+                .style(amoled_input_style(p)),
+            text_input("Members (comma separated)...", &self.new_group_members)
+                .on_input(UiMessage::NewGroupMembersChanged)
+                .padding(9)
+                .size(13)
+                .style(amoled_input_style(p)),
+            button(text("Create Group Chat").size(12))
+                .padding([7, 14])
+                .style(pill_button_style(
+                    p.accent_signal_blue,
+                    p.accent_signal_blue_hover,
+                    p.text_on_accent,
+                    None,
+                    8.0,
+                ))
+                .on_press(UiMessage::CreateGroupChat),
+        ]
+        .spacing(8);
+
+        let card = container(
+            column![
+                row![
+                    text("New Chat or Group")
+                        .size(16)
+                        .color(to_iced_color(p.text_primary)),
+                    Space::new().width(Length::Fill),
+                    compact_icon_button("✕", UiMessage::ToggleNewChatModal, false, p),
+                ]
+                .align_y(Alignment::Center),
+                button(text("📝 Note to Self").size(13))
+                    .width(Length::Fill)
+                    .padding([8, 12])
+                    .style(pill_button_style(
+                        p.surface_3,
+                        p.accent_signal_blue,
+                        p.text_primary,
+                        Some(p.border_subtle),
+                        8.0,
+                    ))
+                    .on_press(UiMessage::OpenNoteToSelf),
+                direct_section,
+                group_section,
+            ]
+            .spacing(14),
+        )
+        .max_width(460.0)
+        .padding(18)
+        .style(move |_| surface_container(p.surface_1, Some(p.border_subtle), 16.0));
+
+        container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .padding(24)
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.78))),
+                ..Default::default()
+            })
+            .into()
+    }
+
+    fn view_prefs_modal(&self) -> Element<'_, UiMessage> {
+        let p = self.controller.palette;
+        let link_summary = match &self.controller.link_state {
+            LinkState::Unlinked => "Unlinked".to_string(),
+            LinkState::PendingQr { .. } => "Linking…".to_string(),
+            LinkState::Linked { device_id, .. } => format!("Linked #{device_id}"),
+        };
+        let sync_summary = match &self.controller.sync_status {
+            SyncStatus::Idle => "Not synced yet".to_string(),
+            SyncStatus::Syncing => "Syncing…".to_string(),
+            SyncStatus::Synced { cursor, .. } => format!("Synced • cursor {cursor}"),
+            SyncStatus::Error(error) => format!("Sync failed: {error}"),
+        };
+        let receipts_enabled = self.controller.read_receipts_enabled;
+        let timer_secs = self
+            .controller
+            .active_chat()
+            .ok()
+            .flatten()
+            .and_then(|chat| chat.disappearing_timer_secs);
+        let timer_label = match timer_secs {
+            Some(30) => "⏱ 30s".to_string(),
+            Some(300) => "⏱ 5m".to_string(),
+            Some(3600) => "⏱ 1h".to_string(),
+            Some(secs) => format!("⏱ {secs}s"),
+            None => "⏱ Off".to_string(),
+        };
+
+        let mut body = Column::new().spacing(12).push(
+            row![
+                text("Preferences & Shortcuts")
+                    .size(16)
+                    .color(to_iced_color(p.text_primary)),
+                Space::new().width(Length::Fill),
+                compact_icon_button("✕", UiMessage::TogglePrefsModal, false, p),
+            ]
+            .align_y(Alignment::Center),
+        );
+
+        body = body.push(
+            row![
+                chip_button(
+                    if receipts_enabled {
+                        "✓✓ Read Receipts On"
+                    } else {
+                        "✓✓ Read Receipts Off"
+                    },
+                    UiMessage::ToggleReadReceipts,
+                    receipts_enabled,
+                    p
+                ),
+                chip_button(
+                    format!("{timer_label} Disappearing"),
+                    UiMessage::CycleDisappearingTimer,
+                    timer_secs.is_some(),
+                    p
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+
+        body = body.push(
+            column![
+                text("Device & Sync")
+                    .size(12)
+                    .color(to_iced_color(p.text_secondary)),
+                text(format!("Device: {link_summary} • Sync: {sync_summary}"))
+                    .size(11)
+                    .color(to_iced_color(p.text_muted)),
+                row![
+                    chip_button("Sync Now", UiMessage::SyncNow, false, p),
+                    chip_button(
+                        if self.show_link_panel {
+                            "Close Link Panel"
+                        } else {
+                            "Link Device"
+                        },
+                        UiMessage::ToggleLinkPanel,
+                        self.show_link_panel,
+                        p
+                    ),
+                    chip_button("Unlink Device", UiMessage::UnlinkDevice, false, p),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(6),
+        );
+        if self.show_link_panel {
+            body = body.push(self.view_link_panel());
+        }
+
+        body = body.push(
+            column![
+                text("Keyboard Shortcuts")
+                    .size(12)
+                    .color(to_iced_color(p.text_secondary)),
+                text("Ctrl+K — Search messages")
+                    .size(12)
+                    .color(to_iced_color(p.text_primary)),
+                text("Ctrl+F — Search in current chat")
+                    .size(12)
+                    .color(to_iced_color(p.text_primary)),
+                text("Ctrl+N — New chat or group")
+                    .size(12)
+                    .color(to_iced_color(p.text_primary)),
+                text("Ctrl+Shift+N — Note to Self")
+                    .size(12)
+                    .color(to_iced_color(p.text_primary)),
+                text("Ctrl+, — Preferences")
+                    .size(12)
+                    .color(to_iced_color(p.text_primary)),
+                text("Enter — Send message")
+                    .size(12)
+                    .color(to_iced_color(p.text_primary)),
+                text("Shift+Enter — New line")
+                    .size(12)
+                    .color(to_iced_color(p.text_primary)),
+                text("Esc — Close panel or lightbox")
+                    .size(12)
+                    .color(to_iced_color(p.text_primary)),
+            ]
+            .spacing(4),
+        );
+
+        let card = container(scrollable(body).height(Length::Shrink))
+            .max_width(560.0)
+            .padding(18)
+            .style(move |_| surface_container(p.surface_1, Some(p.border_subtle), 16.0));
+
+        container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .padding(24)
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.78))),
+                ..Default::default()
+            })
+            .into()
+    }
+}
+
+fn media_section<'a>(
+    content: Column<'a, UiMessage>,
+    title: &'a str,
+    entries: Vec<String>,
+    p: AmoledPalette,
+) -> Column<'a, UiMessage> {
+    let mut col = content.push(text(title).size(12).color(to_iced_color(p.text_secondary)));
+    if entries.is_empty() {
+        col = col.push(text("None").size(11).color(to_iced_color(p.text_muted)));
+    } else {
+        for entry in entries {
+            col = col.push(
+                container(text(entry).size(12).color(to_iced_color(p.text_primary)))
+                    .width(Length::Fill)
+                    .padding([6, 8])
+                    .style(move |_| surface_container(p.surface_2, Some(p.border_subtle), 6.0)),
+            );
+        }
+    }
+    col
+}
+
+fn compact_icon_button<'a>(
+    label: &'a str,
+    message: UiMessage,
+    active: bool,
+    p: AmoledPalette,
+) -> Element<'a, UiMessage> {
+    button(text(label).size(14))
+        .padding([4, 8])
+        .style(pill_button_style(
+            if active {
+                p.accent_signal_blue
+            } else {
+                p.surface_2
+            },
+            p.accent_signal_blue_hover,
+            if active {
+                p.text_on_accent
+            } else {
+                p.text_primary
+            },
+            Some(if active {
+                p.accent_signal_blue
+            } else {
+                p.border_subtle
+            }),
+            8.0,
+        ))
+        .on_press(message)
+        .into()
+}
+
+fn chip_button<'a>(
+    label: impl Into<String>,
+    message: UiMessage,
+    active: bool,
+    p: AmoledPalette,
+) -> Element<'a, UiMessage> {
+    button(text(label.into()).size(11))
+        .padding([5, 9])
+        .style(pill_button_style(
+            if active {
+                p.accent_signal_blue
+            } else {
+                p.surface_3
+            },
+            p.accent_signal_blue_hover,
+            if active {
+                p.text_on_accent
+            } else {
+                p.text_primary
+            },
+            Some(if active {
+                p.accent_signal_blue
+            } else {
+                p.border_subtle
+            }),
+            8.0,
+        ))
+        .on_press(message)
+        .into()
 }
 
 fn format_file_size(bytes: u64) -> String {
@@ -2467,5 +3941,370 @@ mod tests {
         let _ = app.update(UiMessage::ImportStickerPackFromPath(json_path));
         assert_eq!(app.controller.selected_sticker_pack_id, "custom-owls");
         assert!(app.controller.stickers.get_pack("custom-owls").is_some());
+    }
+
+    #[test]
+    fn note_to_self_button_opens_pinned_note_chat() {
+        let (mut app, _) = SignalIcedApp::boot_demo();
+        let _ = app.update(UiMessage::OpenNoteToSelf);
+        let chat = app.controller.active_chat().unwrap().unwrap();
+        assert_eq!(chat.id, "chat-note-to-self");
+        assert_eq!(chat.title, "Note to Self");
+        assert!(chat.pinned);
+    }
+
+    #[test]
+    fn new_chat_modal_creates_direct_and_group_chats() {
+        let (mut app, _) = SignalIcedApp::boot_demo();
+        assert!(!app.show_new_chat_modal);
+        let _ = app.update(UiMessage::ToggleNewChatModal);
+        assert!(app.show_new_chat_modal);
+
+        let _ = app.update(UiMessage::NewDirectNameChanged("Dana Park".into()));
+        let _ = app.update(UiMessage::NewDirectPhoneChanged("+1-555-0100".into()));
+        let _ = app.update(UiMessage::CreateDirectChat);
+        assert!(!app.show_new_chat_modal);
+        let direct = app.controller.active_chat().unwrap().unwrap();
+        assert_eq!(direct.title, "Dana Park");
+        assert!(!direct.is_group());
+        match &direct.kind {
+            ChatKind::Direct { peer_id } => {
+                let contact = app.controller.store.get_contact(peer_id).unwrap().unwrap();
+                assert_eq!(contact.phone_number.as_deref(), Some("+1-555-0100"));
+            }
+            other => panic!("expected direct chat, got {other:?}"),
+        }
+
+        let _ = app.update(UiMessage::ToggleNewChatModal);
+        let _ = app.update(UiMessage::NewGroupTitleChanged("Trip Crew".into()));
+        let _ = app.update(UiMessage::NewGroupMembersChanged("Eve, Frank".into()));
+        let _ = app.update(UiMessage::CreateGroupChat);
+        assert!(!app.show_new_chat_modal);
+        let group = app.controller.active_chat().unwrap().unwrap();
+        assert_eq!(group.title, "Trip Crew");
+        match &group.kind {
+            ChatKind::Group { member_ids } => {
+                assert_eq!(member_ids.len(), 3);
+                assert!(member_ids.contains(&app.controller.self_contact.id));
+            }
+            other => panic!("expected group chat, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn archived_tab_and_mark_unread_filter_chats() {
+        let (mut app, _) = SignalIcedApp::boot_demo();
+        let _ = app.update(UiMessage::SelectChat("chat-bob".into()));
+        let _ = app.update(UiMessage::ToggleArchiveChat("chat-bob".into()));
+        assert!(
+            app.controller
+                .store
+                .get_chat("chat-bob")
+                .unwrap()
+                .unwrap()
+                .archived
+        );
+        assert!(
+            app.controller
+                .archived_chats()
+                .unwrap()
+                .iter()
+                .any(|chat| chat.id == "chat-bob")
+        );
+        assert!(
+            app.controller
+                .active_chats()
+                .unwrap()
+                .iter()
+                .all(|chat| chat.id != "chat-bob")
+        );
+
+        let _ = app.update(UiMessage::SetSidebarFilter(SidebarFilter::Archived));
+        assert_eq!(app.sidebar_filter, SidebarFilter::Archived);
+        assert!(!app.unread_only);
+
+        let _ = app.update(UiMessage::ToggleArchiveChat("chat-bob".into()));
+        let _ = app.update(UiMessage::SelectChat("chat-bob".into()));
+        let _ = app.update(UiMessage::MarkChatUnread("chat-bob".into()));
+        let unread = app
+            .controller
+            .store
+            .get_chat("chat-bob")
+            .unwrap()
+            .unwrap()
+            .unread_count;
+        assert!(unread >= 1);
+
+        let _ = app.update(UiMessage::SetSidebarFilter(SidebarFilter::Unread));
+        assert_eq!(app.sidebar_filter, SidebarFilter::Unread);
+        assert!(app.unread_only);
+    }
+
+    #[test]
+    fn pin_mute_and_chat_bubble_color_selection() {
+        let (mut app, _) = SignalIcedApp::boot_demo();
+        let _ = app.update(UiMessage::TogglePinChat("chat-bob".into()));
+        let _ = app.update(UiMessage::ToggleMuteChat("chat-bob".into()));
+        let bob = app.controller.store.get_chat("chat-bob").unwrap().unwrap();
+        assert!(bob.pinned);
+        assert!(bob.muted);
+
+        let _ = app.update(UiMessage::SelectChat("chat-bob".into()));
+        let _ = app.update(UiMessage::SelectChatColor(ChatColorPreset::Crimson));
+        assert_eq!(
+            app.controller.chat_bubble_color("chat-bob"),
+            ChatColorPreset::Crimson.rgb()
+        );
+        assert_eq!(
+            app.outgoing_bubble_color("chat-bob"),
+            ChatColorPreset::Crimson.rgb()
+        );
+    }
+
+    #[test]
+    fn safety_number_verify_toggle_persists() {
+        let (mut app, _) = SignalIcedApp::boot_demo();
+        let _ = app.update(UiMessage::SelectChat("chat-alice".into()));
+        let safety = app.controller.safety_number_for_chat("chat-alice").unwrap();
+        assert_eq!(safety.digits.len(), 60);
+        assert_eq!(safety.groups.len(), 12);
+        assert!(safety.groups.iter().all(|group| group.len() == 5));
+        assert!(!safety.verified);
+
+        let _ = app.update(UiMessage::ToggleChatVerified);
+        assert!(
+            app.controller
+                .safety_number_for_chat("chat-alice")
+                .unwrap()
+                .verified
+        );
+        let _ = app.update(UiMessage::ToggleChatVerified);
+        assert!(
+            !app.controller
+                .safety_number_for_chat("chat-alice")
+                .unwrap()
+                .verified
+        );
+    }
+
+    #[test]
+    fn contact_block_toggle_for_direct_chat() {
+        let (mut app, _) = SignalIcedApp::boot_demo();
+        let _ = app.update(UiMessage::SelectChat("chat-alice".into()));
+        assert!(!app.controller.is_contact_blocked("contact-alice"));
+        let _ = app.update(UiMessage::ToggleBlockContact);
+        assert!(app.controller.is_contact_blocked("contact-alice"));
+        let _ = app.update(UiMessage::ToggleBlockContact);
+        assert!(!app.controller.is_contact_blocked("contact-alice"));
+    }
+
+    #[test]
+    fn poll_create_vote_and_close_flow() {
+        let (mut app, _) = SignalIcedApp::boot_demo();
+        let _ = app.update(UiMessage::TogglePollCreator);
+        assert!(app.poll_creator_open);
+        let _ = app.update(UiMessage::PollQuestionChanged("Lunch?".into()));
+        let _ = app.update(UiMessage::PollOptionsChanged("Pizza, Sushi".into()));
+        let _ = app.update(UiMessage::CreatePoll);
+        assert!(!app.poll_creator_open);
+
+        let msg = app
+            .controller
+            .active_messages()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        let MessageBody::Poll(poll) = &msg.body else {
+            panic!("expected poll message, got {:?}", msg.body);
+        };
+        assert_eq!(poll.question, "Lunch?");
+        assert_eq!(poll.options.len(), 2);
+
+        let _ = app.update(UiMessage::VotePoll {
+            message_id: msg.id.clone(),
+            option_index: 0,
+        });
+        let _ = app.update(UiMessage::VotePoll {
+            message_id: msg.id.clone(),
+            option_index: 1,
+        });
+        let updated = app.controller.store.get_message(&msg.id).unwrap().unwrap();
+        let MessageBody::Poll(poll) = &updated.body else {
+            panic!("expected poll message");
+        };
+        assert_eq!(poll.options[0].voter_ids.len(), 0);
+        assert_eq!(poll.options[1].voter_ids.len(), 1);
+
+        let _ = app.update(UiMessage::ClosePoll(msg.id.clone()));
+        let closed = app.controller.store.get_message(&msg.id).unwrap().unwrap();
+        let MessageBody::Poll(poll) = &closed.body else {
+            panic!("expected poll message");
+        };
+        assert!(poll.closed);
+        let _ = app.update(UiMessage::VotePoll {
+            message_id: msg.id.clone(),
+            option_index: 0,
+        });
+        assert!(app.controller.status_banner.is_some());
+    }
+
+    #[test]
+    fn message_forward_and_pin_banner_flow() {
+        let (mut app, _) = SignalIcedApp::boot_demo();
+        let source = app.controller.active_messages().unwrap()[0].clone();
+        let _ = app.update(UiMessage::StartForward(source.id.clone()));
+        assert_eq!(
+            app.forwarding_message_id.as_deref(),
+            Some(source.id.as_str())
+        );
+        let _ = app.update(UiMessage::ForwardToChat("chat-bob".into()));
+        assert!(app.forwarding_message_id.is_none());
+        let bob_msgs = app.controller.store.list_messages("chat-bob").unwrap();
+        let forwarded = bob_msgs.last().unwrap();
+        assert!(forwarded.forwarded);
+        assert_eq!(forwarded.body, source.body);
+
+        let _ = app.update(UiMessage::PinMessage(source.id.clone()));
+        assert_eq!(
+            app.controller
+                .pinned_message("chat-alice")
+                .unwrap()
+                .unwrap()
+                .id,
+            source.id
+        );
+        let _ = app.update(UiMessage::UnpinPinnedMessage);
+        assert!(
+            app.controller
+                .pinned_message("chat-alice")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn view_once_photo_opens_once_then_shows_viewed() {
+        let (mut app, _) = SignalIcedApp::boot_demo();
+        let _ = app.update(UiMessage::ToggleViewOnceMode);
+        assert!(app.view_once_mode);
+        let _ = app.update(UiMessage::AttachSamplePicture);
+        assert!(!app.view_once_mode);
+        let pending = app.controller.pending_picture.clone().unwrap();
+        assert!(pending.view_once);
+        let _ = app.update(UiMessage::SendMessage);
+        let sent = app
+            .controller
+            .active_messages()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        let MessageBody::Picture(pic) = &sent.body else {
+            panic!("expected picture message");
+        };
+        assert!(pic.view_once);
+        assert!(pic.viewed_at_ms.is_none());
+
+        let _ = app.update(UiMessage::OpenViewOnce(sent.id.clone()));
+        assert!(app.lightbox_picture.is_some());
+        let viewed = app.controller.store.get_message(&sent.id).unwrap().unwrap();
+        let MessageBody::Picture(pic) = &viewed.body else {
+            panic!("expected picture message");
+        };
+        assert!(pic.viewed_at_ms.is_some());
+
+        let _ = app.update(UiMessage::CloseLightbox);
+        assert!(app.lightbox_picture.is_none());
+        let _ = app.update(UiMessage::OpenViewOnce(sent.id.clone()));
+        assert!(app.lightbox_picture.is_none());
+        assert!(app.controller.status_banner.is_some());
+    }
+
+    #[test]
+    fn all_media_drawer_collects_photos_files_voice_notes_and_links() {
+        let (mut app, _) = SignalIcedApp::boot_demo();
+        let _ = app.update(UiMessage::ToggleNewChatModal);
+        let _ = app.update(UiMessage::NewDirectNameChanged("Media Chat".into()));
+        let _ = app.update(UiMessage::CreateDirectChat);
+        let _ = app.update(UiMessage::ToggleMediaDrawer);
+        assert!(app.show_media_drawer);
+
+        let _ = app.update(UiMessage::AttachSamplePicture);
+        let _ = app.update(UiMessage::ComposerChanged("AMOLED photo".into()));
+        let _ = app.update(UiMessage::SendMessage);
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("report.pdf");
+        std::fs::write(&file_path, b"%PDF-1.4 sample").unwrap();
+        let _ = app.update(UiMessage::AttachFileFromPath(file_path));
+        let _ = app.update(UiMessage::SendQuickVoiceNote);
+        let _ = app.update(UiMessage::ComposerChanged(
+            "Read https://example.com/hello-world today".into(),
+        ));
+        let _ = app.update(UiMessage::SendMessage);
+
+        let items = app.all_media_items();
+        assert_eq!(items.photos.len(), 1);
+        assert_eq!(items.files.len(), 1);
+        assert_eq!(items.voice_notes.len(), 1);
+        assert_eq!(items.links.len(), 1);
+        assert_eq!(items.links[0].domain, "example.com");
+        assert_eq!(items.links[0].title, "Hello World");
+    }
+
+    #[test]
+    fn group_rename_add_remove_and_leave_flow() {
+        let (mut app, _) = SignalIcedApp::boot_demo();
+        let _ = app.update(UiMessage::SelectChat("chat-rust-devs".into()));
+
+        let _ = app.update(UiMessage::GroupRenameChanged("Rust Core Team".into()));
+        let _ = app.update(UiMessage::RenameGroup);
+        assert_eq!(
+            app.controller
+                .store
+                .get_chat("chat-rust-devs")
+                .unwrap()
+                .unwrap()
+                .title,
+            "Rust Core Team"
+        );
+
+        let _ = app.update(UiMessage::GroupMemberNameChanged("Zoe".into()));
+        let _ = app.update(UiMessage::AddGroupMember);
+        let chat = app
+            .controller
+            .store
+            .get_chat("chat-rust-devs")
+            .unwrap()
+            .unwrap();
+        let ChatKind::Group { member_ids } = &chat.kind else {
+            panic!("expected group");
+        };
+        assert_eq!(member_ids.len(), 5);
+
+        let _ = app.update(UiMessage::RemoveGroupMember("contact-maya".into()));
+        let chat = app
+            .controller
+            .store
+            .get_chat("chat-rust-devs")
+            .unwrap()
+            .unwrap();
+        let ChatKind::Group { member_ids } = &chat.kind else {
+            panic!("expected group");
+        };
+        assert_eq!(member_ids.len(), 4);
+        assert!(!member_ids.contains(&"contact-maya".to_string()));
+
+        let _ = app.update(UiMessage::LeaveGroup);
+        let chat = app
+            .controller
+            .store
+            .get_chat("chat-rust-devs")
+            .unwrap()
+            .unwrap();
+        let ChatKind::Group { member_ids } = &chat.kind else {
+            panic!("expected group");
+        };
+        assert!(!member_ids.contains(&app.controller.self_contact.id));
     }
 }
