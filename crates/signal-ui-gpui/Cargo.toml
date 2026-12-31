@@ -12,3 +12,5 @@ signal-core.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 tempfile.workspace = true
+rfd = "0.18"
+chrono.workspace = true

@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 
+use chrono::{DateTime, Local, Utc};
 use gpui::{Context, FocusHandle, KeyDownEvent, SharedString, Window, div, img, prelude::*, px};
 use signal_core::{
     ActivePicker, AppController, Chat, EmojiCategory, Message as CoreMessage, MessageBody,
@@ -14,6 +16,7 @@ pub struct SignalGpuiApp {
     _media_dir: TempDir,
     focus_handle: Option<FocusHandle>,
     search_focused: bool,
+    unread_only: bool,
 }
 
 impl SignalGpuiApp {
@@ -27,6 +30,7 @@ impl SignalGpuiApp {
             _media_dir: media_dir,
             focus_handle,
             search_focused: false,
+            unread_only: false,
         }
     }
 
@@ -55,6 +59,26 @@ impl SignalGpuiApp {
         }
     }
 
+    pub fn attach_picture_from_path(&mut self, path: &Path) {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.controller.status_banner = Some(err.to_string());
+                return;
+            }
+        };
+        let filename = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "picture".to_string());
+        if let Err(err) = self
+            .controller
+            .attach_picture_bytes(&bytes, &filename, None)
+        {
+            self.controller.status_banner = Some(err.to_string());
+        }
+    }
+
     pub fn send_sticker(&mut self, pack_id: &str, sticker_id: &str) {
         if let Err(err) = self.controller.send_sticker(pack_id, sticker_id) {
             self.controller.status_banner = Some(err.to_string());
@@ -74,6 +98,21 @@ impl SignalGpuiApp {
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
+        if key == "tab" {
+            self.search_focused = !self.search_focused;
+            cx.notify();
+            return;
+        }
+        if key == "u" && (event.keystroke.modifiers.control || event.keystroke.modifiers.platform) {
+            if self.search_focused {
+                let _ = self.controller.set_search_query("");
+            } else {
+                self.controller.composer_text.clear();
+            }
+            cx.notify();
+            return;
+        }
+
         if self.search_focused {
             match key {
                 "backspace" => {
@@ -130,7 +169,18 @@ impl SignalGpuiApp {
         let mut list = div().flex().flex_col().gap_2().flex_1().overflow_hidden();
 
         if has_search {
-            if self.controller.search_results.is_empty() {
+            let results: Vec<_> = self
+                .controller
+                .search_results
+                .iter()
+                .filter(|hit| {
+                    !self.unread_only
+                        || chats
+                            .iter()
+                            .any(|chat| chat.id == hit.chat_id && chat.unread_count > 0)
+                })
+                .collect();
+            if results.is_empty() {
                 list = list.child(
                     div()
                         .text_sm()
@@ -138,7 +188,7 @@ impl SignalGpuiApp {
                         .child("No matching messages"),
                 );
             } else {
-                for (idx, hit) in self.controller.search_results.iter().enumerate() {
+                for (idx, hit) in results.into_iter().enumerate() {
                     let chat_id = hit.chat_id.clone();
                     list = list.child(
                         div()
@@ -173,7 +223,10 @@ impl SignalGpuiApp {
                 }
             }
         } else {
-            for (idx, chat) in chats.into_iter().enumerate() {
+            for (idx, chat) in filter_chats(chats, self.unread_only)
+                .into_iter()
+                .enumerate()
+            {
                 list = list.child(self.render_chat_row(idx, chat, theme, cx));
             }
         }
@@ -201,17 +254,47 @@ impl SignalGpuiApp {
                     )
                     .child(
                         div()
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .bg(theme.accent_signal_blue)
-                            .text_xs()
-                            .text_color(theme.text_on_accent)
-                            .child(if unread_total > 0 {
-                                format!("AMOLED • {unread_total}")
-                            } else {
-                                "AMOLED".to_string()
-                            }),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("toggle-unread-filter")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(if self.unread_only {
+                                        theme.accent_signal_blue
+                                    } else {
+                                        theme.surface_3
+                                    })
+                                    .text_xs()
+                                    .text_color(if self.unread_only {
+                                        theme.text_on_accent
+                                    } else {
+                                        theme.text_secondary
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.unread_only = !this.unread_only;
+                                        cx.notify();
+                                    }))
+                                    .child(if self.unread_only { "Unread" } else { "All" }),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(theme.accent_signal_blue)
+                                    .text_xs()
+                                    .text_color(theme.text_on_accent)
+                                    .child(if unread_total > 0 {
+                                        format!("AMOLED • {unread_total}")
+                                    } else {
+                                        "AMOLED".to_string()
+                                    }),
+                            ),
                     ),
             )
             .child(
@@ -238,7 +321,13 @@ impl SignalGpuiApp {
                         this.search_focused = true;
                         cx.notify();
                     }))
-                    .child(search_placeholder),
+                    .child({
+                        let mut input = div().flex().items_center().child(search_placeholder);
+                        if self.search_focused {
+                            input = input.child(div().text_color(theme.text_muted).child("|"));
+                        }
+                        input
+                    }),
             )
             .child(list)
     }
@@ -445,15 +534,23 @@ impl SignalGpuiApp {
             }
         }
 
+        let timestamp = DateTime::<Utc>::from_timestamp_millis(msg.timestamp_ms)
+            .map(|timestamp| timestamp.with_timezone(&Local).format("%H:%M").to_string())
+            .unwrap_or_else(|| "--:--".to_string());
         bubble = bubble.child(
             div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap_1()
                 .text_xs()
                 .text_color(if msg.is_outgoing {
                     theme.text_on_accent
                 } else {
                     theme.text_muted
                 })
-                .child(msg.status.glyph()),
+                .child(msg.status.glyph())
+                .child(timestamp),
         );
 
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -860,7 +957,12 @@ impl Render for SignalGpuiApp {
                     .bg(theme.surface_3)
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.attach_sample_picture();
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"])
+                            .pick_file()
+                        {
+                            this.attach_picture_from_path(&path);
+                        }
                         cx.notify();
                     }))
                     .child("📷"),
@@ -926,7 +1028,13 @@ impl Render for SignalGpuiApp {
                         this.search_focused = false;
                         cx.notify();
                     }))
-                    .child(composer_display),
+                    .child({
+                        let mut input = div().flex().items_center().child(composer_display);
+                        if !self.search_focused {
+                            input = input.child(div().text_color(theme.text_muted).child("|"));
+                        }
+                        input
+                    }),
             )
             .child(
                 div()
@@ -961,6 +1069,17 @@ impl Render for SignalGpuiApp {
         }
 
         root
+    }
+}
+
+fn filter_chats(chats: Vec<Chat>, unread_only: bool) -> Vec<Chat> {
+    if unread_only {
+        chats
+            .into_iter()
+            .filter(|chat| chat.unread_count > 0)
+            .collect()
+    } else {
+        chats
     }
 }
 
@@ -1011,5 +1130,50 @@ mod tests {
             app.controller.active_chat().unwrap().unwrap().unread_count,
             0
         );
+    }
+
+    #[test]
+    fn attach_picture_from_path_reads_file_and_preserves_filename() {
+        let mut app = SignalGpuiApp::new_demo(None);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("picked-picture.png");
+        let png = generate_sample_png(12, 8, (44, 107, 237)).unwrap();
+        std::fs::write(&path, png).unwrap();
+
+        app.attach_picture_from_path(&path);
+
+        let picture = app.controller.pending_picture.as_ref().unwrap();
+        assert_eq!(picture.filename, "picked-picture.png");
+        assert_eq!(picture.width, 12);
+        assert_eq!(picture.height, 8);
+    }
+
+    #[test]
+    fn attach_picture_from_nonexistent_path_sets_status_banner() {
+        let mut app = SignalGpuiApp::new_demo(None);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("missing.png");
+
+        app.attach_picture_from_path(&path);
+
+        assert!(app.controller.status_banner.is_some());
+        assert!(app.controller.pending_picture.is_none());
+    }
+
+    #[test]
+    fn unread_filter_keeps_only_chats_with_unread_messages() {
+        let app = SignalGpuiApp::new_demo(None);
+        let mut chats = app.controller.chats().unwrap();
+        for chat in &mut chats {
+            chat.unread_count = if chat.id == "chat-rust-devs" { 2 } else { 0 };
+        }
+
+        let all_chats = filter_chats(chats.clone(), false);
+        let unread_chats = filter_chats(chats, true);
+
+        assert_eq!(all_chats.len(), 3);
+        assert_eq!(unread_chats.len(), 1);
+        assert_eq!(unread_chats[0].id, "chat-rust-devs");
+        assert!(unread_chats.iter().all(|chat| chat.unread_count > 0));
     }
 }
