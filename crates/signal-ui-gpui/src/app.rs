@@ -9,9 +9,10 @@ use gpui::{
 };
 use signal_core::emoji::SkinTone;
 use signal_core::{
-    ActivePicker, AppController, AppPaths, Chat, EmojiCategory, LinkState, Message as CoreMessage,
-    MessageBody, NotificationEvent, PictureAttachment, QUICK_REACTIONS, Rgb, SyncStatus,
-    generate_sample_png, load_or_create_db_key,
+    ActivePicker, AppController, AppPaths, Chat, ChatColorPreset, ChatKind, CoreResult,
+    EmojiCategory, LinkState, Message as CoreMessage, MessageBody, NotificationEvent,
+    PictureAttachment, QUICK_REACTIONS, Rgb, SafetyNumber, SyncStatus, generate_sample_png,
+    load_or_create_db_key,
 };
 use tempfile::TempDir;
 
@@ -19,15 +20,61 @@ use crate::theme::{GpuiAmoledTheme, to_gpui_color};
 
 const DISAPPEARING_TIMER_PRESETS: [Option<u64>; 4] = [None, Some(30), Some(300), Some(3600)];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChatFilter {
+    All,
+    Unread,
+    Archived,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FormField {
+    DirectName,
+    DirectPhone,
+    GroupName,
+    GroupMembers,
+    PollQuestion,
+    PollOptions,
+    RenameGroup,
+    AddGroupMember,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SharedMediaItems {
+    pub photos: Vec<String>,
+    pub files: Vec<String>,
+    pub voice_notes: Vec<String>,
+    pub links: Vec<String>,
+}
+
 pub struct SignalGpuiApp {
     pub controller: AppController,
     _media_dir: Option<TempDir>,
     _background_sync_task: Option<Task<()>>,
     focus_handle: Option<FocusHandle>,
     search_focused: bool,
-    unread_only: bool,
+    chat_filter: ChatFilter,
+    in_chat_search_open: bool,
+    in_chat_search_query: String,
     sync_panel_open: bool,
     device_link_panel_open: bool,
+    new_chat_open: bool,
+    preferences_open: bool,
+    shortcuts_open: bool,
+    chat_info_open: bool,
+    media_drawer_open: bool,
+    poll_creator_open: bool,
+    view_once_enabled: bool,
+    forward_message_id: Option<String>,
+    form_focus: Option<FormField>,
+    direct_name: String,
+    direct_phone: String,
+    group_name: String,
+    group_members: String,
+    poll_question: String,
+    poll_options: String,
+    rename_group: String,
+    add_group_member: String,
     pub selected_skin_tone: SkinTone,
     pub lightbox_picture: Option<PictureAttachment>,
     pub editing_message_id: Option<String>,
@@ -45,9 +92,28 @@ impl SignalGpuiApp {
             _background_sync_task: None,
             focus_handle,
             search_focused: false,
-            unread_only: false,
+            chat_filter: ChatFilter::All,
+            in_chat_search_open: false,
+            in_chat_search_query: String::new(),
             sync_panel_open: false,
             device_link_panel_open: false,
+            new_chat_open: false,
+            preferences_open: false,
+            shortcuts_open: false,
+            chat_info_open: false,
+            media_drawer_open: false,
+            poll_creator_open: false,
+            view_once_enabled: false,
+            forward_message_id: None,
+            form_focus: None,
+            direct_name: String::new(),
+            direct_phone: String::new(),
+            group_name: String::new(),
+            group_members: String::new(),
+            poll_question: String::new(),
+            poll_options: String::new(),
+            rename_group: String::new(),
+            add_group_member: String::new(),
             selected_skin_tone: SkinTone::Default,
             lightbox_picture: None,
             editing_message_id: None,
@@ -67,9 +133,28 @@ impl SignalGpuiApp {
                     _background_sync_task: None,
                     focus_handle: cx.as_ref().map(|c| c.focus_handle()),
                     search_focused: false,
-                    unread_only: false,
+                    chat_filter: ChatFilter::All,
+                    in_chat_search_open: false,
+                    in_chat_search_query: String::new(),
                     sync_panel_open: false,
                     device_link_panel_open: false,
+                    new_chat_open: false,
+                    preferences_open: false,
+                    shortcuts_open: false,
+                    chat_info_open: false,
+                    media_drawer_open: false,
+                    poll_creator_open: false,
+                    view_once_enabled: false,
+                    forward_message_id: None,
+                    form_focus: None,
+                    direct_name: String::new(),
+                    direct_phone: String::new(),
+                    group_name: String::new(),
+                    group_members: String::new(),
+                    poll_question: String::new(),
+                    poll_options: String::new(),
+                    rename_group: String::new(),
+                    add_group_member: String::new(),
                     selected_skin_tone: SkinTone::Default,
                     lightbox_picture: None,
                     editing_message_id: None,
@@ -524,6 +609,23 @@ impl SignalGpuiApp {
         }
     }
 
+    fn attach_view_once_picture_from_path(&mut self, path: &Path) {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.controller.status_banner = Some(err.to_string());
+                return;
+            }
+        };
+        let filename = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "picture".to_string());
+        if let Err(err) = self.attach_view_once_picture(&bytes, &filename) {
+            self.controller.status_banner = Some(err.to_string());
+        }
+    }
+
     pub fn send_sticker(&mut self, pack_id: &str, sticker_id: &str) {
         if let Err(err) = self.controller.send_sticker(pack_id, sticker_id) {
             self.controller.status_banner = Some(err.to_string());
@@ -536,6 +638,286 @@ impl SignalGpuiApp {
         }
     }
 
+    pub fn open_note_to_self(&mut self) -> CoreResult<Chat> {
+        let chat = self.controller.open_or_create_note_to_self()?;
+        self.new_chat_open = false;
+        self.search_focused = false;
+        Ok(chat)
+    }
+
+    pub fn create_direct_chat(
+        &mut self,
+        name: impl Into<String>,
+        phone: Option<String>,
+    ) -> CoreResult<Chat> {
+        let name = name.into();
+        if name.trim().is_empty() {
+            return Err(signal_core::CoreError::Service(
+                "contact name cannot be empty".into(),
+            ));
+        }
+        let chat = self.controller.create_direct_chat(name.trim(), phone)?;
+        self.new_chat_open = false;
+        self.direct_name.clear();
+        self.direct_phone.clear();
+        Ok(chat)
+    }
+
+    pub fn create_group_chat(
+        &mut self,
+        title: impl Into<String>,
+        members: Vec<String>,
+    ) -> CoreResult<Chat> {
+        let title = title.into();
+        if title.trim().is_empty() {
+            return Err(signal_core::CoreError::Service(
+                "group name cannot be empty".into(),
+            ));
+        }
+        let chat = self.controller.create_group_chat(title.trim(), members)?;
+        self.new_chat_open = false;
+        self.group_name.clear();
+        self.group_members.clear();
+        Ok(chat)
+    }
+
+    pub fn toggle_chat_pin(&mut self, chat_id: &str) -> CoreResult<bool> {
+        self.controller.toggle_pin_chat(chat_id)
+    }
+
+    pub fn toggle_chat_mute(&mut self, chat_id: &str) -> CoreResult<bool> {
+        self.controller.toggle_mute_chat(chat_id)
+    }
+
+    pub fn toggle_chat_archive(&mut self, chat_id: &str) -> CoreResult<bool> {
+        self.controller.toggle_archive_chat(chat_id)
+    }
+
+    pub fn mark_chat_unread(&mut self, chat_id: &str) -> CoreResult<()> {
+        self.controller.mark_chat_unread(chat_id)
+    }
+
+    pub fn set_chat_color(&mut self, chat_id: &str, preset: ChatColorPreset) -> CoreResult<()> {
+        self.controller.set_chat_bubble_color(chat_id, preset)
+    }
+
+    pub fn toggle_chat_verification(&mut self, chat_id: &str) -> CoreResult<SafetyNumber> {
+        let current = self.controller.safety_number_for_chat(chat_id)?;
+        self.controller
+            .set_chat_verified(chat_id, !current.verified)
+    }
+
+    pub fn toggle_contact_block(&mut self, contact_id: &str) -> CoreResult<bool> {
+        self.controller.toggle_block_contact(contact_id)
+    }
+
+    pub fn create_poll(
+        &mut self,
+        question: impl Into<String>,
+        options: Vec<String>,
+        allow_multiple: bool,
+    ) -> CoreResult<CoreMessage> {
+        let question = question.into();
+        if question.trim().is_empty() {
+            return Err(signal_core::CoreError::Service(
+                "poll question cannot be empty".into(),
+            ));
+        }
+        self.controller.send_poll(question, options, allow_multiple)
+    }
+
+    pub fn vote_in_poll(
+        &mut self,
+        message_id: &str,
+        option_index: usize,
+    ) -> CoreResult<CoreMessage> {
+        self.controller.vote_poll(message_id, option_index)
+    }
+
+    pub fn close_chat_poll(&mut self, message_id: &str) -> CoreResult<CoreMessage> {
+        self.controller.close_poll(message_id)
+    }
+
+    pub fn forward_message_to(
+        &mut self,
+        message_id: &str,
+        target_chat_id: &str,
+    ) -> CoreResult<CoreMessage> {
+        self.controller.forward_message(message_id, target_chat_id)
+    }
+
+    pub fn pin_chat_message(&mut self, message_id: &str) -> CoreResult<()> {
+        let chat_id = self.active_chat_id()?;
+        self.controller.pin_message_in_chat(&chat_id, message_id)
+    }
+
+    pub fn unpin_chat_message(&mut self) -> CoreResult<()> {
+        let chat_id = self.active_chat_id()?;
+        self.controller.unpin_message_in_chat(&chat_id)
+    }
+
+    pub fn attach_view_once_picture(&mut self, bytes: &[u8], filename: &str) -> CoreResult<()> {
+        self.controller
+            .attach_view_once_picture_bytes(bytes, filename)?;
+        self.view_once_enabled = false;
+        Ok(())
+    }
+
+    pub fn open_view_once_message(&mut self, message_id: &str) -> CoreResult<bool> {
+        let bytes = self.controller.open_view_once_media(message_id)?;
+        let Some(bytes) = bytes else {
+            self.lightbox_picture = None;
+            self.controller.status_banner = Some("Viewed".into());
+            return Ok(false);
+        };
+        drop(bytes);
+        let message = self
+            .controller
+            .store
+            .get_message(message_id)?
+            .ok_or_else(|| {
+                signal_core::CoreError::Service("view-once message disappeared".into())
+            })?;
+        let MessageBody::Picture(picture) = message.body else {
+            return Err(signal_core::CoreError::Service(
+                "message is not a picture".into(),
+            ));
+        };
+        self.controller.status_banner = None;
+        self.lightbox_picture = Some(picture);
+        Ok(true)
+    }
+
+    pub fn shared_media_for_active_chat(&self) -> CoreResult<SharedMediaItems> {
+        let messages = self.controller.active_messages()?;
+        let mut media = SharedMediaItems::default();
+        for message in messages.into_iter().filter(|message| !message.deleted) {
+            match &message.body {
+                MessageBody::Picture(picture) => media.photos.push(picture.filename.clone()),
+                MessageBody::File(file) => media.files.push(file.filename.clone()),
+                MessageBody::VoiceNote(voice) => media.voice_notes.push(voice.filename.clone()),
+                _ => {}
+            }
+            if let Some(preview) = message.link_preview {
+                media
+                    .links
+                    .push(format!("{} — {}", preview.domain, preview.title));
+            }
+        }
+        Ok(media)
+    }
+
+    pub fn rename_active_group(&mut self, title: &str) -> CoreResult<Chat> {
+        let chat_id = self.active_chat_id()?;
+        self.controller.rename_group(&chat_id, title.trim())
+    }
+
+    pub fn add_active_group_member(&mut self, name: &str) -> CoreResult<Chat> {
+        let chat_id = self.active_chat_id()?;
+        if name.trim().is_empty() {
+            return Err(signal_core::CoreError::Service(
+                "member name cannot be empty".into(),
+            ));
+        }
+        self.controller.add_group_member(&chat_id, name.trim())
+    }
+
+    pub fn remove_active_group_member(&mut self, member_id: &str) -> CoreResult<Chat> {
+        let chat_id = self.active_chat_id()?;
+        self.controller.remove_group_member(&chat_id, member_id)
+    }
+
+    pub fn leave_active_group(&mut self) -> CoreResult<Chat> {
+        let chat_id = self.active_chat_id()?;
+        self.controller.leave_group(&chat_id)
+    }
+
+    fn active_chat_id(&self) -> CoreResult<String> {
+        self.controller
+            .active_chat_id
+            .clone()
+            .ok_or_else(|| signal_core::CoreError::ChatNotFound("no active chat selected".into()))
+    }
+
+    fn set_form_text(&mut self, text: &str) {
+        let target = match self.form_focus {
+            Some(FormField::DirectName) => &mut self.direct_name,
+            Some(FormField::DirectPhone) => &mut self.direct_phone,
+            Some(FormField::GroupName) => &mut self.group_name,
+            Some(FormField::GroupMembers) => &mut self.group_members,
+            Some(FormField::PollQuestion) => &mut self.poll_question,
+            Some(FormField::PollOptions) => &mut self.poll_options,
+            Some(FormField::RenameGroup) => &mut self.rename_group,
+            Some(FormField::AddGroupMember) => &mut self.add_group_member,
+            None => return,
+        };
+        target.push_str(text);
+    }
+
+    fn pop_form_text(&mut self) -> bool {
+        let target = match self.form_focus {
+            Some(FormField::DirectName) => &mut self.direct_name,
+            Some(FormField::DirectPhone) => &mut self.direct_phone,
+            Some(FormField::GroupName) => &mut self.group_name,
+            Some(FormField::GroupMembers) => &mut self.group_members,
+            Some(FormField::PollQuestion) => &mut self.poll_question,
+            Some(FormField::PollOptions) => &mut self.poll_options,
+            Some(FormField::RenameGroup) => &mut self.rename_group,
+            Some(FormField::AddGroupMember) => &mut self.add_group_member,
+            None => return false,
+        };
+        target.pop().is_some()
+    }
+
+    fn handle_command_shortcut(&mut self, key: &str, shift: bool) -> bool {
+        match key.to_ascii_lowercase().as_str() {
+            "n" if !shift => self.new_chat_open = true,
+            "f" if shift => {
+                self.in_chat_search_open = true;
+                self.in_chat_search_query.clear();
+                self.search_focused = false;
+            }
+            "f" => {
+                self.search_focused = !self.search_focused;
+                self.in_chat_search_open = false;
+            }
+            "m" if shift => {
+                self.media_drawer_open = !self.media_drawer_open;
+                if self.media_drawer_open {
+                    self.chat_info_open = false;
+                }
+            }
+            "a" if shift => {
+                if let Some(chat_id) = self.controller.active_chat_id.clone()
+                    && let Err(err) = self.toggle_chat_archive(&chat_id)
+                {
+                    self.controller.status_banner = Some(err.to_string());
+                }
+            }
+            "," | "comma" => self.preferences_open = !self.preferences_open,
+            "/" | "slash" => {
+                self.shortcuts_open = !self.shortcuts_open;
+                if self.shortcuts_open {
+                    self.preferences_open = false;
+                }
+            }
+            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" if !shift => {
+                let index = key.parse::<usize>().unwrap_or(1) - 1;
+                match self.controller.active_chats() {
+                    Ok(chats) => {
+                        if let Some(chat) = chats.get(index) {
+                            let chat_id = chat.id.clone();
+                            self.select_chat(&chat_id);
+                        }
+                    }
+                    Err(err) => self.controller.status_banner = Some(err.to_string()),
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -544,11 +926,22 @@ impl SignalGpuiApp {
     ) {
         let key = event.keystroke.key.as_str();
         let command = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+        let shift = event.keystroke.modifiers.shift;
+
+        if command && self.handle_command_shortcut(key, shift) {
+            cx.notify();
+            return;
+        }
+
         if command && key.eq_ignore_ascii_case("v") {
             if let Some(item) = cx.read_from_clipboard()
                 && let Some(text) = item.text()
             {
-                if self.search_focused {
+                if self.form_focus.is_some() {
+                    self.set_form_text(&text);
+                } else if self.in_chat_search_open {
+                    self.in_chat_search_query.push_str(&text);
+                } else if self.search_focused {
                     let mut query = self.controller.search_query.clone();
                     query.push_str(&text);
                     let _ = self.controller.set_search_query(query);
@@ -579,6 +972,43 @@ impl SignalGpuiApp {
                 let _ = self.controller.set_search_query("");
             } else {
                 self.controller.composer_text.clear();
+            }
+            cx.notify();
+            return;
+        }
+
+        if self.form_focus.is_some() {
+            match key {
+                "backspace" => {
+                    if !self.pop_form_text() {
+                        self.form_focus = None;
+                    }
+                }
+                "escape" => self.form_focus = None,
+                _ => {
+                    if let Some(ch) = &event.keystroke.key_char {
+                        self.set_form_text(ch);
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        if self.in_chat_search_open {
+            match key {
+                "backspace" => {
+                    self.in_chat_search_query.pop();
+                }
+                "escape" => {
+                    self.in_chat_search_open = false;
+                    self.in_chat_search_query.clear();
+                }
+                _ => {
+                    if let Some(ch) = &event.keystroke.key_char {
+                        self.in_chat_search_query.push_str(ch);
+                    }
+                }
             }
             cx.notify();
             return;
@@ -629,9 +1059,899 @@ impl SignalGpuiApp {
         cx.notify();
     }
 
+    fn render_text_field(
+        &self,
+        label: &'static str,
+        value: &str,
+        field: FormField,
+        theme: GpuiAmoledTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let focused = self.form_focus == Some(field);
+        let display = if value.is_empty() {
+            format!("{label}: click and type")
+        } else {
+            format!("{label}: {value}")
+        };
+        div()
+            .id(label)
+            .w_full()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(theme.surface_2)
+            .border_1()
+            .border_color(if focused {
+                theme.accent_signal_blue
+            } else {
+                theme.border_subtle
+            })
+            .text_sm()
+            .text_color(if value.is_empty() {
+                theme.text_muted
+            } else {
+                theme.text_primary
+            })
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.form_focus = Some(field);
+                this.search_focused = false;
+                cx.notify();
+            }))
+            .child(display)
+    }
+
+    fn render_new_chat_panel(
+        &self,
+        theme: GpuiAmoledTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x000000d8))
+            .child(
+                div()
+                    .w(px(430.0))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_4()
+                    .rounded_xl()
+                    .bg(theme.surface_1)
+                    .border_1()
+                    .border_color(theme.border_strong)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .text_color(theme.text_primary)
+                                    .child("New conversation"),
+                            )
+                            .child(
+                                div()
+                                    .id("close-new-chat")
+                                    .cursor_pointer()
+                                    .text_color(theme.text_secondary)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.new_chat_open = false;
+                                        this.form_focus = None;
+                                        cx.notify();
+                                    }))
+                                    .child("✕"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("new-note-to-self")
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(theme.surface_2)
+                            .text_sm()
+                            .text_color(theme.text_primary)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Err(err) = this.open_note_to_self() {
+                                    this.controller.status_banner = Some(err.to_string());
+                                }
+                                cx.notify();
+                            }))
+                            .child("📝  Note to Self"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.text_secondary)
+                            .child("Create a direct chat"),
+                    )
+                    .child(self.render_text_field(
+                        "Name",
+                        &self.direct_name,
+                        FormField::DirectName,
+                        theme,
+                        cx,
+                    ))
+                    .child(self.render_text_field(
+                        "Phone (optional)",
+                        &self.direct_phone,
+                        FormField::DirectPhone,
+                        theme,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .id("create-direct-chat")
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(theme.accent_signal_blue)
+                            .text_sm()
+                            .text_color(theme.text_on_accent)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let phone = (!this.direct_phone.trim().is_empty())
+                                    .then(|| this.direct_phone.trim().to_string());
+                                if let Err(err) = this
+                                    .create_direct_chat(this.direct_name.trim().to_string(), phone)
+                                {
+                                    this.controller.status_banner = Some(err.to_string());
+                                }
+                                this.form_focus = None;
+                                cx.notify();
+                            }))
+                            .child("Create Direct Chat"),
+                    )
+                    .child(
+                        div()
+                            .border_t_1()
+                            .border_color(theme.border_subtle)
+                            .pt_2()
+                            .text_xs()
+                            .text_color(theme.text_secondary)
+                            .child("Create a group · separate member names with commas"),
+                    )
+                    .child(self.render_text_field(
+                        "Group name",
+                        &self.group_name,
+                        FormField::GroupName,
+                        theme,
+                        cx,
+                    ))
+                    .child(self.render_text_field(
+                        "Members",
+                        &self.group_members,
+                        FormField::GroupMembers,
+                        theme,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .id("create-group-chat")
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(theme.accent_signal_blue)
+                            .text_sm()
+                            .text_color(theme.text_on_accent)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let members = this
+                                    .group_members
+                                    .split(',')
+                                    .map(str::trim)
+                                    .filter(|name| !name.is_empty())
+                                    .map(str::to_string)
+                                    .collect();
+                                let title = this.group_name.trim().to_string();
+                                if let Err(err) = this.create_group_chat(title, members) {
+                                    this.controller.status_banner = Some(err.to_string());
+                                }
+                                this.form_focus = None;
+                                cx.notify();
+                            }))
+                            .child("Create Group Chat"),
+                    ),
+            )
+    }
+
+    fn render_preferences_modal(
+        &self,
+        theme: GpuiAmoledTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x000000d8))
+            .child(
+                div()
+                    .w(px(430.0))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_4()
+                    .rounded_xl()
+                    .bg(theme.surface_1)
+                    .border_1()
+                    .border_color(theme.border_strong)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .text_color(theme.text_primary)
+                                    .child("Preferences"),
+                            )
+                            .child(
+                                div()
+                                    .id("close-preferences")
+                                    .cursor_pointer()
+                                    .text_color(theme.text_secondary)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.preferences_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child("✕"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("preferences-receipts")
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(theme.surface_2)
+                            .text_sm()
+                            .text_color(theme.text_primary)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_read_receipts();
+                                cx.notify();
+                            }))
+                            .child(format!(
+                                "Read receipts  ·  {}",
+                                if self.controller.read_receipts_enabled {
+                                    "On"
+                                } else {
+                                    "Off"
+                                }
+                            )),
+                    )
+                    .child(div().text_xs().text_color(theme.text_secondary).child(
+                        "Signal Blue • AMOLED black • device linking and sync are in the sidebar",
+                    ))
+                    .child(
+                        div()
+                            .id("open-shortcuts")
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(theme.surface_3)
+                            .text_sm()
+                            .text_color(theme.text_primary)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.preferences_open = false;
+                                this.shortcuts_open = true;
+                                cx.notify();
+                            }))
+                            .child("Keyboard shortcuts"),
+                    ),
+            )
+    }
+
+    fn render_shortcuts_modal(
+        &self,
+        theme: GpuiAmoledTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x000000d8))
+            .child(
+                div()
+                    .w(px(430.0))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_4()
+                    .rounded_xl()
+                    .bg(theme.surface_1)
+                    .border_1()
+                    .border_color(theme.border_strong)
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .text_color(theme.text_primary)
+                                    .child("Keyboard shortcuts"),
+                            )
+                            .child(
+                                div()
+                                    .id("close-shortcuts")
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.shortcuts_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child("✕"),
+                            ),
+                    )
+                    .children(
+                        [
+                            "Ctrl+N  ·  New chat",
+                            "Ctrl+F  ·  Search messages",
+                            "Ctrl+Shift+F  ·  Search this chat",
+                            "Ctrl+Shift+M  ·  All media",
+                            "Ctrl+Shift+A  ·  Archive chat",
+                            "Ctrl+,  ·  Preferences",
+                            "Ctrl+/  ·  Keyboard shortcuts",
+                            "Ctrl+1…9  ·  Jump to chat",
+                        ]
+                        .into_iter()
+                        .map(|shortcut| {
+                            div()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(theme.surface_2)
+                                .text_sm()
+                                .text_color(theme.text_secondary)
+                                .child(shortcut)
+                        }),
+                    ),
+            )
+    }
+
+    fn render_chat_info_drawer(
+        &self,
+        theme: GpuiAmoledTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Some(chat) = self.controller.active_chat().ok().flatten() else {
+            return div().w(px(300.0));
+        };
+        let chat_id = chat.id.clone();
+        let mut drawer = div()
+            .w(px(330.0))
+            .h_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_3()
+            .bg(theme.surface_1)
+            .border_l_1()
+            .border_color(theme.border_subtle)
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_base()
+                            .text_color(theme.text_primary)
+                            .child(chat.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("close-chat-info")
+                            .cursor_pointer()
+                            .text_color(theme.text_secondary)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.chat_info_open = false;
+                                cx.notify();
+                            }))
+                            .child("✕"),
+                    ),
+            );
+
+        let mut controls = div().flex().flex_wrap().gap_1();
+        let pinned_label = if chat.pinned {
+            "Unpin chat"
+        } else {
+            "Pin chat"
+        };
+        let muted_label = if chat.muted { "Unmute" } else { "Mute" };
+        let archived_label = if chat.archived {
+            "Unarchive"
+        } else {
+            "Archive"
+        };
+        for (control_id, label, action) in [
+            ("info-pin-chat", pinned_label, 0_u8),
+            ("info-mute-chat", muted_label, 1_u8),
+            ("info-archive-chat", archived_label, 2_u8),
+            ("info-mark-unread", "Mark unread", 3_u8),
+        ] {
+            let chat_id = chat_id.clone();
+            controls = controls.child(
+                div()
+                    .id(control_id)
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(theme.surface_2)
+                    .text_xs()
+                    .text_color(theme.text_primary)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let result = match action {
+                            0 => this.toggle_chat_pin(&chat_id).map(|_| ()),
+                            1 => this.toggle_chat_mute(&chat_id).map(|_| ()),
+                            2 => this.toggle_chat_archive(&chat_id).map(|_| ()),
+                            _ => this.mark_chat_unread(&chat_id),
+                        };
+                        if let Err(err) = result {
+                            this.controller.status_banner = Some(err.to_string());
+                        }
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+        drawer = drawer.child(controls).child(
+            div()
+                .text_sm()
+                .text_color(theme.text_primary)
+                .child("Message color"),
+        );
+        let current_color = self.controller.chat_bubble_color(&chat_id);
+        let mut swatches = div().flex().flex_wrap().gap_2();
+        for (index, preset) in ChatColorPreset::ALL.into_iter().enumerate() {
+            let chat_id = chat_id.clone();
+            let color = to_gpui_color(preset.rgb());
+            swatches = swatches.child(
+                div()
+                    .id(("chat-color", index))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(theme.surface_2)
+                    .border_1()
+                    .border_color(if current_color == preset.rgb() {
+                        theme.accent_signal_blue
+                    } else {
+                        theme.border_subtle
+                    })
+                    .text_xs()
+                    .text_color(theme.text_secondary)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Err(err) = this.set_chat_color(&chat_id, preset) {
+                            this.controller.status_banner = Some(err.to_string());
+                        }
+                        cx.notify();
+                    }))
+                    .child(div().size(px(10.0)).rounded_full().bg(color))
+                    .child(preset.label()),
+            );
+        }
+        drawer = drawer.child(swatches);
+
+        match self.controller.safety_number_for_chat(&chat_id) {
+            Ok(safety_number) => {
+                drawer = drawer.child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.text_primary)
+                        .child("Safety number"),
+                );
+                let mut grid = div().flex().flex_wrap().gap_1();
+                for (index, group) in safety_number.groups.iter().enumerate() {
+                    grid = grid.child(
+                        div()
+                            .id(("safety-group", index))
+                            .w(px(62.0))
+                            .px_1()
+                            .py_1()
+                            .rounded_md()
+                            .bg(theme.surface_2)
+                            .text_center()
+                            .text_xs()
+                            .text_color(theme.text_primary)
+                            .child(group.clone()),
+                    );
+                }
+                let verified = safety_number.verified;
+                let chat_id = chat_id.clone();
+                drawer = drawer.child(grid).child(
+                    div()
+                        .id("toggle-verified")
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(if verified {
+                            theme.accent_signal_blue
+                        } else {
+                            theme.surface_2
+                        })
+                        .text_xs()
+                        .text_color(if verified {
+                            theme.text_on_accent
+                        } else {
+                            theme.text_primary
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Err(err) = this.toggle_chat_verification(&chat_id) {
+                                this.controller.status_banner = Some(err.to_string());
+                            }
+                            cx.notify();
+                        }))
+                        .child(if verified {
+                            "✓ Verified · Unverify"
+                        } else {
+                            "Verify safety number"
+                        }),
+                );
+            }
+            Err(err) => {
+                drawer = drawer.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.danger)
+                        .child(err.to_string()),
+                );
+            }
+        }
+
+        match chat.kind {
+            ChatKind::Direct { peer_id } => {
+                let blocked = self.controller.is_contact_blocked(&peer_id);
+                drawer = drawer.child(
+                    div()
+                        .id("toggle-contact-block")
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(theme.surface_2)
+                        .text_xs()
+                        .text_color(theme.danger)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Err(err) = this.toggle_contact_block(&peer_id) {
+                                this.controller.status_banner = Some(err.to_string());
+                            }
+                            cx.notify();
+                        }))
+                        .child(if blocked {
+                            "Unblock contact"
+                        } else {
+                            "Block contact"
+                        }),
+                );
+            }
+            ChatKind::Group { member_ids } => {
+                drawer = drawer
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.text_primary)
+                            .child("Group members"),
+                    )
+                    .child(self.render_text_field(
+                        "Rename group",
+                        &self.rename_group,
+                        FormField::RenameGroup,
+                        theme,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .id("rename-group")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(theme.surface_2)
+                            .text_xs()
+                            .text_color(theme.text_primary)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let title = this.rename_group.trim().to_string();
+                                match this.rename_active_group(&title) {
+                                    Ok(_) => this.rename_group.clear(),
+                                    Err(err) => {
+                                        this.controller.status_banner = Some(err.to_string())
+                                    }
+                                }
+                                this.form_focus = None;
+                                cx.notify();
+                            }))
+                            .child("Rename"),
+                    )
+                    .child(self.render_text_field(
+                        "Add member",
+                        &self.add_group_member,
+                        FormField::AddGroupMember,
+                        theme,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .id("add-group-member")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(theme.surface_2)
+                            .text_xs()
+                            .text_color(theme.text_primary)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let name = this.add_group_member.trim().to_string();
+                                match this.add_active_group_member(&name) {
+                                    Ok(_) => this.add_group_member.clear(),
+                                    Err(err) => {
+                                        this.controller.status_banner = Some(err.to_string())
+                                    }
+                                }
+                                this.form_focus = None;
+                                cx.notify();
+                            }))
+                            .child("Add member"),
+                    );
+                for (index, member_id) in member_ids.iter().enumerate() {
+                    let name = self
+                        .controller
+                        .store
+                        .get_contact(member_id)
+                        .ok()
+                        .flatten()
+                        .map_or_else(|| member_id.clone(), |contact| contact.name);
+                    let member_id = member_id.clone();
+                    if member_id != self.controller.self_contact.id {
+                        drawer = drawer.child(
+                            div()
+                                .id(("remove-member", index))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(theme.surface_2)
+                                .text_xs()
+                                .text_color(theme.text_secondary)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Err(err) = this.remove_active_group_member(&member_id) {
+                                        this.controller.status_banner = Some(err.to_string());
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(format!("{name}  ·  Remove")),
+                        );
+                    }
+                }
+                drawer = drawer.child(
+                    div()
+                        .id("leave-group")
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(theme.surface_2)
+                        .text_xs()
+                        .text_color(theme.danger)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Err(err) = this.leave_active_group() {
+                                this.controller.status_banner = Some(err.to_string());
+                            }
+                            cx.notify();
+                        }))
+                        .child("Leave group"),
+                );
+            }
+        }
+        drawer
+    }
+
+    fn render_media_drawer(
+        &self,
+        theme: GpuiAmoledTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut drawer = div()
+            .w(px(300.0))
+            .h_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .bg(theme.surface_1)
+            .border_l_1()
+            .border_color(theme.border_subtle)
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_base()
+                            .text_color(theme.text_primary)
+                            .child("Shared media"),
+                    )
+                    .child(
+                        div()
+                            .id("close-media-drawer")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.media_drawer_open = false;
+                                cx.notify();
+                            }))
+                            .child("✕"),
+                    ),
+            );
+        match self.shared_media_for_active_chat() {
+            Ok(media) => {
+                for (section, items) in [
+                    ("Photos", media.photos),
+                    ("Files", media.files),
+                    ("Voice Notes", media.voice_notes),
+                    ("Links", media.links),
+                ] {
+                    drawer = drawer.child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.accent_signal_blue)
+                            .child(section),
+                    );
+                    if items.is_empty() {
+                        drawer = drawer.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.text_muted)
+                                .child("None shared"),
+                        );
+                    } else {
+                        for (index, item) in items.into_iter().enumerate() {
+                            drawer = drawer.child(
+                                div()
+                                    .id(("media-item", index))
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(theme.surface_2)
+                                    .text_xs()
+                                    .text_color(theme.text_secondary)
+                                    .child(item),
+                            );
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                drawer = drawer.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.danger)
+                        .child(err.to_string()),
+                );
+            }
+        }
+        drawer
+    }
+
+    fn render_poll_creator(
+        &self,
+        theme: GpuiAmoledTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .bg(theme.surface_1)
+            .border_t_1()
+            .border_color(theme.border_subtle)
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.text_primary)
+                            .child("Create a poll"),
+                    )
+                    .child(
+                        div()
+                            .id("close-poll-creator")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.poll_creator_open = false;
+                                this.form_focus = None;
+                                cx.notify();
+                            }))
+                            .child("✕"),
+                    ),
+            )
+            .child(self.render_text_field(
+                "Question",
+                &self.poll_question,
+                FormField::PollQuestion,
+                theme,
+                cx,
+            ))
+            .child(self.render_text_field(
+                "Options (comma-separated)",
+                &self.poll_options,
+                FormField::PollOptions,
+                theme,
+                cx,
+            ))
+            .child(
+                div()
+                    .id("send-poll")
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(theme.accent_signal_blue)
+                    .text_sm()
+                    .text_color(theme.text_on_accent)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let options = this
+                            .poll_options
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|option| !option.is_empty())
+                            .map(str::to_string)
+                            .collect();
+                        let question = this.poll_question.trim().to_string();
+                        match this.create_poll(question, options, false) {
+                            Ok(_) => {
+                                this.poll_creator_open = false;
+                                this.poll_question.clear();
+                                this.poll_options.clear();
+                                this.form_focus = None;
+                            }
+                            Err(err) => this.controller.status_banner = Some(err.to_string()),
+                        }
+                        cx.notify();
+                    }))
+                    .child("Create Poll"),
+            )
+    }
+
     fn render_sidebar(&self, theme: GpuiAmoledTheme, cx: &mut Context<Self>) -> impl IntoElement {
         let unread_total = self.controller.total_unread_count().unwrap_or(0);
-        let chats = self.controller.chats().unwrap_or_default();
+        let chats = if self.chat_filter == ChatFilter::Archived {
+            self.controller.archived_chats().unwrap_or_default()
+        } else {
+            self.controller.active_chats().unwrap_or_default()
+        };
+        let archived_count = self
+            .controller
+            .archived_chats()
+            .map_or(0, |chats| chats.len());
         let has_search = !self.controller.search_query.trim().is_empty();
         let link_summary = match &self.controller.link_state {
             LinkState::Unlinked => "Unlinked".to_string(),
@@ -659,7 +1979,7 @@ impl SignalGpuiApp {
                 .search_results
                 .iter()
                 .filter(|hit| {
-                    !self.unread_only
+                    self.chat_filter != ChatFilter::Unread
                         || chats
                             .iter()
                             .any(|chat| chat.id == hit.chat_id && chat.unread_count > 0)
@@ -708,7 +2028,7 @@ impl SignalGpuiApp {
                 }
             }
         } else {
-            for (idx, chat) in filter_chats(chats, self.unread_only)
+            for (idx, chat) in filter_chats(chats, self.chat_filter == ChatFilter::Unread)
                 .into_iter()
                 .enumerate()
             {
@@ -741,46 +2061,93 @@ impl SignalGpuiApp {
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap_1()
                             .child(
                                 div()
-                                    .id("toggle-unread-filter")
+                                    .id("new-chat")
                                     .px_2()
                                     .py_1()
                                     .rounded_md()
-                                    .bg(if self.unread_only {
-                                        theme.accent_signal_blue
-                                    } else {
-                                        theme.surface_3
-                                    })
+                                    .bg(theme.surface_3)
                                     .text_xs()
-                                    .text_color(if self.unread_only {
-                                        theme.text_on_accent
-                                    } else {
-                                        theme.text_secondary
-                                    })
+                                    .text_color(theme.text_primary)
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.unread_only = !this.unread_only;
+                                        this.new_chat_open = !this.new_chat_open;
                                         cx.notify();
                                     }))
-                                    .child(if self.unread_only { "Unread" } else { "All" }),
+                                    .child("+"),
                             )
                             .child(
                                 div()
+                                    .id("sidebar-note-to-self")
                                     .px_2()
                                     .py_1()
                                     .rounded_md()
-                                    .bg(theme.accent_signal_blue)
+                                    .bg(theme.surface_3)
                                     .text_xs()
-                                    .text_color(theme.text_on_accent)
-                                    .child(if unread_total > 0 {
-                                        format!("AMOLED • {unread_total}")
-                                    } else {
-                                        "AMOLED".to_string()
-                                    }),
+                                    .text_color(theme.text_primary)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Err(err) = this.open_note_to_self() {
+                                            this.controller.status_banner = Some(err.to_string());
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("📝"),
+                            )
+                            .child(
+                                div()
+                                    .id("sidebar-preferences")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(theme.surface_3)
+                                    .text_xs()
+                                    .text_color(theme.text_primary)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.preferences_open = !this.preferences_open;
+                                        this.shortcuts_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child("⚙"),
                             ),
                     ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(filter_tab(
+                        "filter-all",
+                        "All".into(),
+                        self.chat_filter == ChatFilter::All,
+                        theme,
+                        cx,
+                        ChatFilter::All,
+                    ))
+                    .child(filter_tab(
+                        "filter-unread",
+                        if unread_total > 0 {
+                            format!("Unread {unread_total}")
+                        } else {
+                            "Unread".into()
+                        },
+                        self.chat_filter == ChatFilter::Unread,
+                        theme,
+                        cx,
+                        ChatFilter::Unread,
+                    ))
+                    .child(filter_tab(
+                        "filter-archived",
+                        format!("Archived ({archived_count})"),
+                        self.chat_filter == ChatFilter::Archived,
+                        theme,
+                        cx,
+                        ChatFilter::Archived,
+                    )),
             )
             .child(
                 div()
@@ -936,6 +2303,7 @@ impl SignalGpuiApp {
             .last_message_preview
             .clone()
             .unwrap_or_else(|| "No messages yet".to_string());
+        let draft = self.controller.draft_for_chat(&chat.id);
         let chat_id = chat.id.clone();
 
         let mut title_row = div().flex().items_center().justify_between().child(
@@ -944,6 +2312,19 @@ impl SignalGpuiApp {
                 .text_color(theme.text_primary)
                 .child(chat.title.clone()),
         );
+        if chat.pinned || chat.muted {
+            let indicators = format!(
+                "{}{}",
+                if chat.pinned { "📌" } else { "" },
+                if chat.muted { " 🔇" } else { "" }
+            );
+            title_row = title_row.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.text_secondary)
+                    .child(indicators),
+            );
+        }
 
         if chat.unread_count > 0 {
             title_row = title_row.child(
@@ -992,8 +2373,8 @@ impl SignalGpuiApp {
                     .text_color(theme.text_on_accent)
                     .child(chat.initials()),
             )
-            .child(
-                div()
+            .child({
+                let mut details = div()
                     .flex_1()
                     .flex()
                     .flex_col()
@@ -1006,8 +2387,17 @@ impl SignalGpuiApp {
                         } else {
                             preview
                         },
-                    )),
-            )
+                    ));
+                if let Some(draft) = draft {
+                    details = details.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.accent_signal_blue)
+                            .child(format!("Draft: {draft}")),
+                    );
+                }
+                details
+            })
     }
 
     fn render_message_bubble(
@@ -1030,7 +2420,14 @@ impl SignalGpuiApp {
         if matches!(msg.body, MessageBody::Sticker(_)) {
             bubble = bubble.bg(theme.canvas);
         } else if msg.is_outgoing {
-            bubble = bubble.bg(theme.bubble_outgoing);
+            let color = self
+                .controller
+                .active_chat_id
+                .as_deref()
+                .map(|chat_id| self.controller.chat_bubble_color(chat_id))
+                .map(to_gpui_color)
+                .unwrap_or(theme.bubble_outgoing);
+            bubble = bubble.bg(color);
         } else {
             bubble = bubble
                 .bg(theme.bubble_incoming)
@@ -1044,6 +2441,18 @@ impl SignalGpuiApp {
                     .text_xs()
                     .text_color(theme.accent_signal_blue)
                     .child(msg.sender_name.clone()),
+            );
+        }
+        if msg.forwarded {
+            bubble = bubble.child(
+                div()
+                    .text_xs()
+                    .text_color(if msg.is_outgoing {
+                        theme.text_on_accent
+                    } else {
+                        theme.text_secondary
+                    })
+                    .child("↪ Forwarded"),
             );
         }
 
@@ -1096,7 +2505,39 @@ impl SignalGpuiApp {
             MessageBody::Picture(pic) => {
                 let img_path = self.controller.media.path_for(&pic.hash, pic.format);
                 let mut pic_col = div().flex().flex_col().gap_2();
-                if img_path.is_file() {
+                if pic.view_once {
+                    let label = if pic.viewed_at_ms.is_some() {
+                        "Viewed"
+                    } else {
+                        "1️⃣ View-Once Photo"
+                    };
+                    let message_id = msg_id.clone();
+                    let mut badge = div()
+                        .id(("view-once", idx))
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(theme.surface_2)
+                        .text_xs()
+                        .text_color(if pic.viewed_at_ms.is_some() {
+                            theme.text_muted
+                        } else {
+                            theme.accent_signal_blue
+                        })
+                        .child(label);
+                    if pic.viewed_at_ms.is_none() {
+                        badge =
+                            badge
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Err(err) = this.open_view_once_message(&message_id) {
+                                        this.controller.status_banner = Some(err.to_string());
+                                    }
+                                    cx.notify();
+                                }));
+                    }
+                    pic_col = pic_col.child(badge);
+                } else if img_path.is_file() {
                     let picture = pic.clone();
                     pic_col = pic_col.child(
                         img(img_path)
@@ -1242,14 +2683,88 @@ impl SignalGpuiApp {
                     .border_1()
                     .border_color(theme.border_subtle)
                     .child(div().text_sm().text_color(theme.text_primary).child(title));
-                for option in &poll.options {
-                    poll_card =
-                        poll_card.child(div().text_xs().text_color(theme.text_secondary).child(
-                            format!("{} ({} votes)", option.text, option.voter_ids.len()),
+                for (option_index, option) in poll.options.iter().enumerate() {
+                    let message_id = msg_id.clone();
+                    let mut option_row = div()
+                        .id(("poll-option", idx * 100 + option_index))
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(theme.surface_3)
+                        .text_xs()
+                        .text_color(theme.text_secondary)
+                        .child(format!(
+                            "{} ({} votes)",
+                            option.text,
+                            option.voter_ids.len()
                         ));
+                    if !poll.closed {
+                        option_row = option_row.cursor_pointer().on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                if let Err(err) = this.vote_in_poll(&message_id, option_index) {
+                                    this.controller.status_banner = Some(err.to_string());
+                                }
+                                cx.notify();
+                            },
+                        ));
+                    }
+                    poll_card = poll_card.child(option_row);
+                }
+                if msg.is_outgoing && !poll.closed {
+                    let message_id = msg_id.clone();
+                    poll_card = poll_card.child(
+                        div()
+                            .id(("close-poll", idx))
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(theme.surface_3)
+                            .text_xs()
+                            .text_color(theme.text_secondary)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Err(err) = this.close_chat_poll(&message_id) {
+                                    this.controller.status_banner = Some(err.to_string());
+                                }
+                                cx.notify();
+                            }))
+                            .child("Close Poll"),
+                    );
                 }
                 bubble = bubble.child(poll_card);
             }
+        }
+
+        if let Some(preview) = &msg.link_preview {
+            bubble = bubble.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_2()
+                    .rounded_md()
+                    .bg(theme.surface_2)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.accent_signal_blue)
+                            .child(preview.domain.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.text_primary)
+                            .child(preview.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.text_secondary)
+                            .child(preview.url.clone()),
+                    ),
+            );
         }
 
         let timestamp = DateTime::<Utc>::from_timestamp_millis(msg.timestamp_ms)
@@ -1345,6 +2860,36 @@ impl SignalGpuiApp {
                 }))
                 .child("↩"),
         );
+        let forward_id = msg_id.clone();
+        reactions_row = reactions_row.child(
+            div()
+                .id(("forward", idx))
+                .px_1()
+                .text_xs()
+                .text_color(theme.text_secondary)
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.forward_message_id = Some(forward_id.clone());
+                    cx.notify();
+                }))
+                .child("↪"),
+        );
+        let pin_id = msg_id.clone();
+        reactions_row = reactions_row.child(
+            div()
+                .id(("pin-message", idx))
+                .px_1()
+                .text_xs()
+                .text_color(theme.text_secondary)
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Err(err) = this.pin_chat_message(&pin_id) {
+                        this.controller.status_banner = Some(err.to_string());
+                    }
+                    cx.notify();
+                }))
+                .child("📌"),
+        );
         if msg.is_outgoing {
             let edit_id = msg_id.clone();
             reactions_row = reactions_row.child(
@@ -1412,6 +2957,67 @@ impl SignalGpuiApp {
                 );
             }
             stack = stack.child(quick_bar);
+        }
+
+        if self.forward_message_id.as_deref() == Some(msg_id.as_str()) {
+            let mut picker = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .rounded_md()
+                .bg(theme.surface_1)
+                .border_1()
+                .border_color(theme.border_subtle)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.text_secondary)
+                        .child("Forward to"),
+                );
+            match self.controller.active_chats() {
+                Ok(chats) => {
+                    let source_chat_id = msg.chat_id.clone();
+                    for (target_index, chat) in chats
+                        .into_iter()
+                        .filter(|chat| chat.id != source_chat_id)
+                        .enumerate()
+                    {
+                        let target_id = chat.id;
+                        let source_id = msg_id.clone();
+                        picker = picker.child(
+                            div()
+                                .id(("forward-target", target_index))
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(theme.surface_2)
+                                .text_xs()
+                                .text_color(theme.text_primary)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    match this.forward_message_to(&source_id, &target_id) {
+                                        Ok(_) => this.forward_message_id = None,
+                                        Err(err) => {
+                                            this.controller.status_banner = Some(err.to_string())
+                                        }
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(chat.title),
+                        );
+                    }
+                }
+                Err(err) => {
+                    picker = picker.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.danger)
+                            .child(err.to_string()),
+                    );
+                }
+            }
+            stack = stack.child(picker);
         }
 
         let wrapper = div().w_full().flex();
@@ -1719,6 +3325,86 @@ impl Render for SignalGpuiApp {
                     .flex()
                     .items_center()
                     .gap_2()
+                    .child(
+                        div()
+                            .id("toggle-in-chat-search")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(if self.in_chat_search_open {
+                                theme.accent_signal_blue
+                            } else {
+                                theme.surface_2
+                            })
+                            .text_xs()
+                            .text_color(if self.in_chat_search_open {
+                                theme.text_on_accent
+                            } else {
+                                theme.text_secondary
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.in_chat_search_open = !this.in_chat_search_open;
+                                this.in_chat_search_query.clear();
+                                this.search_focused = false;
+                                cx.notify();
+                            }))
+                            .child("🔍"),
+                    )
+                    .child(
+                        div()
+                            .id("toggle-media-drawer")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(if self.media_drawer_open {
+                                theme.accent_signal_blue
+                            } else {
+                                theme.surface_2
+                            })
+                            .text_xs()
+                            .text_color(if self.media_drawer_open {
+                                theme.text_on_accent
+                            } else {
+                                theme.text_secondary
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.media_drawer_open = !this.media_drawer_open;
+                                if this.media_drawer_open {
+                                    this.chat_info_open = false;
+                                }
+                                cx.notify();
+                            }))
+                            .child("🖼"),
+                    )
+                    .child(
+                        div()
+                            .id("toggle-chat-info")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(if self.chat_info_open {
+                                theme.accent_signal_blue
+                            } else {
+                                theme.surface_2
+                            })
+                            .text_xs()
+                            .text_color(if self.chat_info_open {
+                                theme.text_on_accent
+                            } else {
+                                theme.text_secondary
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.chat_info_open = !this.chat_info_open;
+                                if this.chat_info_open {
+                                    this.media_drawer_open = false;
+                                }
+                                cx.notify();
+                            }))
+                            .child("ℹ"),
+                    )
                     .child({
                         let timer_secs = self
                             .controller
@@ -1806,7 +3492,18 @@ impl Render for SignalGpuiApp {
             .bg(theme.canvas)
             .overflow_hidden();
 
-        for (idx, msg) in messages.into_iter().enumerate() {
+        for (idx, msg) in messages
+            .into_iter()
+            .filter(|message| {
+                self.in_chat_search_query.trim().is_empty()
+                    || message
+                        .body
+                        .searchable_text()
+                        .to_lowercase()
+                        .contains(&self.in_chat_search_query.to_lowercase())
+            })
+            .enumerate()
+        {
             feed = feed.child(self.render_message_bubble(idx, msg, theme, cx));
         }
 
@@ -1818,8 +3515,84 @@ impl Render for SignalGpuiApp {
             .bg(theme.canvas)
             .child(header);
 
+        if self.in_chat_search_open {
+            main_pane = main_pane.child(
+                div()
+                    .w_full()
+                    .px_4()
+                    .py_2()
+                    .bg(theme.surface_2)
+                    .text_sm()
+                    .text_color(if self.in_chat_search_query.is_empty() {
+                        theme.text_muted
+                    } else {
+                        theme.text_primary
+                    })
+                    .child(if self.in_chat_search_query.is_empty() {
+                        "Search this conversation...".to_string()
+                    } else {
+                        self.in_chat_search_query.clone()
+                    }),
+            );
+        }
+        if let Some(chat_id) = self.controller.active_chat_id.as_deref() {
+            match self.controller.pinned_message(chat_id) {
+                Ok(Some(pinned)) => {
+                    let preview = pinned.body.preview_text();
+                    main_pane = main_pane.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px_4()
+                            .py_2()
+                            .bg(theme.surface_2)
+                            .border_b_1()
+                            .border_color(theme.border_subtle)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.accent_signal_blue)
+                                            .child("📌 Pinned"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(theme.text_primary)
+                                            .child(preview),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("unpin-message-banner")
+                                    .cursor_pointer()
+                                    .text_color(theme.text_secondary)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Err(err) = this.unpin_chat_message() {
+                                            this.controller.status_banner = Some(err.to_string());
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("✕"),
+                            ),
+                    );
+                }
+                Ok(None) => {}
+                Err(err) => self.controller.status_banner = Some(err.to_string()),
+            }
+        }
+
         if self.device_link_panel_open {
             main_pane = main_pane.child(self.render_device_link_panel(theme, cx));
+        }
+        if self.poll_creator_open {
+            main_pane = main_pane.child(self.render_poll_creator(theme, cx));
         }
         main_pane = main_pane.child(feed);
 
@@ -1994,11 +3767,64 @@ impl Render for SignalGpuiApp {
                             .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"])
                             .pick_file()
                         {
-                            this.attach_picture_from_path(&path);
+                            if this.view_once_enabled {
+                                this.attach_view_once_picture_from_path(&path);
+                            } else {
+                                this.attach_picture_from_path(&path);
+                            }
                         }
                         cx.notify();
                     }))
                     .child("📷"),
+            )
+            .child(
+                div()
+                    .id("toggle-view-once")
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(if self.view_once_enabled {
+                        theme.accent_signal_blue
+                    } else {
+                        theme.surface_3
+                    })
+                    .text_xs()
+                    .text_color(if self.view_once_enabled {
+                        theme.text_on_accent
+                    } else {
+                        theme.text_secondary
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.view_once_enabled = !this.view_once_enabled;
+                        cx.notify();
+                    }))
+                    .child("1️⃣"),
+            )
+            .child(
+                div()
+                    .id("toggle-poll-creator")
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(if self.poll_creator_open {
+                        theme.accent_signal_blue
+                    } else {
+                        theme.surface_3
+                    })
+                    .text_xs()
+                    .text_color(if self.poll_creator_open {
+                        theme.text_on_accent
+                    } else {
+                        theme.text_secondary
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.poll_creator_open = !this.poll_creator_open;
+                        this.form_focus = None;
+                        cx.notify();
+                    }))
+                    .child("📊"),
             )
             .child(
                 div()
@@ -2097,6 +3923,21 @@ impl Render for SignalGpuiApp {
             .child(self.render_sidebar(theme, cx))
             .child(main_pane);
 
+        if self.chat_info_open {
+            root = root.child(self.render_chat_info_drawer(theme, cx));
+        } else if self.media_drawer_open {
+            root = root.child(self.render_media_drawer(theme, cx));
+        }
+        if self.new_chat_open {
+            root = root.child(self.render_new_chat_panel(theme, cx));
+        }
+        if self.preferences_open {
+            root = root.child(self.render_preferences_modal(theme, cx));
+        }
+        if self.shortcuts_open {
+            root = root.child(self.render_shortcuts_modal(theme, cx));
+        }
+
         if let Some(pic) = &self.lightbox_picture {
             let pic_path = self.controller.media.path_for(&pic.hash, pic.format);
             let filename = pic.filename.clone();
@@ -2169,14 +4010,48 @@ impl Render for SignalGpuiApp {
 }
 
 fn filter_chats(chats: Vec<Chat>, unread_only: bool) -> Vec<Chat> {
-    if unread_only {
+    let mut chats: Vec<_> = if unread_only {
         chats
             .into_iter()
             .filter(|chat| chat.unread_count > 0)
             .collect()
     } else {
         chats
-    }
+    };
+    chats.sort_by_key(|chat| !chat.pinned);
+    chats
+}
+
+fn filter_tab(
+    id: &'static str,
+    label: String,
+    active: bool,
+    theme: GpuiAmoledTheme,
+    cx: &mut Context<SignalGpuiApp>,
+    filter: ChatFilter,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .bg(if active {
+            theme.accent_signal_blue
+        } else {
+            theme.surface_3
+        })
+        .text_xs()
+        .text_color(if active {
+            theme.text_on_accent
+        } else {
+            theme.text_secondary
+        })
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.chat_filter = filter;
+            cx.notify();
+        }))
+        .child(label)
 }
 
 #[cfg(test)]
@@ -2447,5 +4322,247 @@ mod tests {
         assert_eq!(unread_chats.len(), 1);
         assert_eq!(unread_chats[0].id, "chat-rust-devs");
         assert!(unread_chats.iter().all(|chat| chat.unread_count > 0));
+    }
+
+    #[test]
+    fn note_to_self_and_new_chat_creation_select_the_new_chat() {
+        let mut app = SignalGpuiApp::new_demo(None);
+
+        let note = app.open_note_to_self().unwrap();
+        assert_eq!(note.id, "chat-note-to-self");
+        assert_eq!(
+            app.controller.active_chat_id.as_deref(),
+            Some(note.id.as_str())
+        );
+
+        let direct = app
+            .create_direct_chat("New Person", Some("+15550101".into()))
+            .unwrap();
+        assert_eq!(direct.title, "New Person");
+        assert!(!direct.is_group());
+        assert_eq!(
+            app.controller.active_chat_id.as_deref(),
+            Some(direct.id.as_str())
+        );
+
+        let group = app
+            .create_group_chat("New Group", vec!["Alice".into(), "Bob".into()])
+            .unwrap();
+        assert_eq!(group.title, "New Group");
+        assert!(group.is_group());
+        assert_eq!(
+            app.controller.active_chat_id.as_deref(),
+            Some(group.id.as_str())
+        );
+    }
+
+    #[test]
+    fn archive_unread_pin_mute_and_chat_color_actions_use_controller() {
+        let mut app = SignalGpuiApp::new_demo(None);
+        let chat_id = app.controller.active_chat_id.clone().unwrap();
+        let before = app.controller.chats().unwrap();
+        let was_pinned = before
+            .iter()
+            .find(|chat| chat.id == chat_id)
+            .unwrap()
+            .pinned;
+        let was_muted = before.iter().find(|chat| chat.id == chat_id).unwrap().muted;
+
+        assert_eq!(app.toggle_chat_pin(&chat_id).unwrap(), !was_pinned);
+        assert_eq!(app.toggle_chat_mute(&chat_id).unwrap(), !was_muted);
+        assert!(app.toggle_chat_archive(&chat_id).unwrap());
+        app.chat_filter = ChatFilter::Archived;
+        assert!(
+            app.controller
+                .archived_chats()
+                .unwrap()
+                .iter()
+                .any(|chat| chat.id == chat_id)
+        );
+        app.mark_chat_unread(&chat_id).unwrap();
+        assert!(
+            app.controller
+                .chats()
+                .unwrap()
+                .iter()
+                .find(|chat| chat.id == chat_id)
+                .unwrap()
+                .unread_count
+                > 0
+        );
+
+        app.set_chat_color(&chat_id, signal_core::ChatColorPreset::Plum)
+            .unwrap();
+        assert_eq!(
+            app.controller.chat_bubble_color(&chat_id),
+            signal_core::ChatColorPreset::Plum.rgb()
+        );
+    }
+
+    #[test]
+    fn safety_number_verification_and_contact_blocking_toggle() {
+        let mut app = SignalGpuiApp::new_demo(None);
+        let chat_id = app.controller.active_chat_id.clone().unwrap();
+        let safety_number = app.controller.safety_number_for_chat(&chat_id).unwrap();
+        assert_eq!(safety_number.groups.len(), 12);
+        assert!(safety_number.groups.iter().all(|group| group.len() == 5));
+
+        let verified = app.toggle_chat_verification(&chat_id).unwrap();
+        assert!(verified.verified);
+        assert!(!app.toggle_chat_verification(&chat_id).unwrap().verified);
+
+        let chat = app.controller.active_chat().unwrap().unwrap();
+        let signal_core::ChatKind::Direct { peer_id } = chat.kind else {
+            panic!("demo active chat is direct");
+        };
+        assert!(app.toggle_contact_block(&peer_id).unwrap());
+        assert!(app.controller.is_contact_blocked(&peer_id));
+        assert!(!app.toggle_contact_block(&peer_id).unwrap());
+        assert!(!app.controller.is_contact_blocked(&peer_id));
+    }
+
+    #[test]
+    fn polls_can_be_created_voted_and_closed() {
+        let mut app = SignalGpuiApp::new_demo(None);
+        let poll = app
+            .create_poll("Lunch?", vec!["Pizza".into(), "Salad".into()], false)
+            .unwrap();
+        let MessageBody::Poll(poll_body) = poll.body else {
+            panic!("message is a poll");
+        };
+        assert_eq!(poll_body.question, "Lunch?");
+
+        let voted = app.vote_in_poll(&poll.id, 1).unwrap();
+        let MessageBody::Poll(voted_poll) = voted.body else {
+            panic!("message remains a poll");
+        };
+        assert_eq!(voted_poll.options[1].voter_ids.len(), 1);
+
+        let closed = app.close_chat_poll(&poll.id).unwrap();
+        let MessageBody::Poll(closed_poll) = closed.body else {
+            panic!("message remains a poll");
+        };
+        assert!(closed_poll.closed);
+    }
+
+    #[test]
+    fn messages_can_be_forwarded_and_pinned_then_unpinned() {
+        let mut app = SignalGpuiApp::new_demo(None);
+        let source = app.controller.active_messages().unwrap()[0].id.clone();
+        let target = app.create_direct_chat("Forward Target", None).unwrap().id;
+        let forwarded = app.forward_message_to(&source, &target).unwrap();
+        assert!(forwarded.forwarded);
+        assert_eq!(forwarded.chat_id, target);
+
+        app.select_chat(&target);
+        app.pin_chat_message(&forwarded.id).unwrap();
+        assert_eq!(
+            app.controller.pinned_message(&target).unwrap().unwrap().id,
+            forwarded.id
+        );
+        app.unpin_chat_message().unwrap();
+        assert!(app.controller.pinned_message(&target).unwrap().is_none());
+    }
+
+    #[test]
+    fn view_once_picture_opens_only_once() {
+        let mut app = SignalGpuiApp::new_demo(None);
+        let bytes = generate_sample_png(12, 8, (44, 107, 237)).unwrap();
+        app.attach_view_once_picture(&bytes, "once.png").unwrap();
+        app.send_composer();
+        let message = app.controller.active_messages().unwrap().pop().unwrap();
+        assert!(matches!(
+            &message.body,
+            MessageBody::Picture(picture) if picture.view_once && picture.viewed_at_ms.is_none()
+        ));
+
+        assert!(app.open_view_once_message(&message.id).unwrap());
+        assert!(app.lightbox_picture.is_some());
+        assert!(!app.open_view_once_message(&message.id).unwrap());
+        assert!(app.lightbox_picture.is_none());
+        assert!(matches!(
+            app.controller.store.get_message(&message.id).unwrap().unwrap().body,
+            MessageBody::Picture(picture) if picture.viewed_at_ms.is_some()
+        ));
+    }
+
+    #[test]
+    fn shared_media_collects_photos_files_voice_notes_and_links() {
+        let mut app = SignalGpuiApp::new_demo(None);
+        app.create_direct_chat("Media Chat", None).unwrap();
+        app.attach_sample_picture();
+        app.send_composer();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("shared.txt");
+        std::fs::write(&path, b"shared").unwrap();
+        app.send_file_attachment(&path);
+        app.controller.send_voice_note(2, b"voice").unwrap();
+        app.controller
+            .set_composer_text("https://example.com/updates");
+        app.send_composer();
+
+        let media = app.shared_media_for_active_chat().unwrap();
+        assert_eq!(media.photos.len(), 1);
+        assert_eq!(media.files.len(), 1);
+        assert_eq!(media.voice_notes.len(), 1);
+        assert_eq!(media.links.len(), 1);
+    }
+
+    #[test]
+    fn group_management_renames_adds_removes_and_leaves_group() {
+        let mut app = SignalGpuiApp::new_demo(None);
+        let group = app
+            .create_group_chat("Planning", vec!["Alice".into()])
+            .unwrap();
+        let renamed = app.rename_active_group("Weekend Planning").unwrap();
+        assert_eq!(renamed.title, "Weekend Planning");
+
+        let updated = app.add_active_group_member("Bob").unwrap();
+        let signal_core::ChatKind::Group { member_ids } = updated.kind else {
+            panic!("chat remains a group");
+        };
+        assert_eq!(member_ids.len(), 3);
+        let without_bob = app.remove_active_group_member(&member_ids[2]).unwrap();
+        let signal_core::ChatKind::Group { member_ids } = without_bob.kind else {
+            panic!("chat remains a group");
+        };
+        assert_eq!(member_ids.len(), 2);
+
+        let left = app.leave_active_group().unwrap();
+        assert_eq!(left.id, group.id);
+        let signal_core::ChatKind::Group { member_ids } = left.kind else {
+            panic!("chat remains a group");
+        };
+        assert_eq!(member_ids.len(), 1);
+    }
+
+    #[test]
+    fn desktop_command_shortcuts_toggle_panels_and_archive_selected_chat() {
+        let mut app = SignalGpuiApp::new_demo(None);
+
+        assert!(app.handle_command_shortcut("n", false));
+        assert!(app.new_chat_open);
+        assert!(app.handle_command_shortcut("f", false));
+        assert!(app.search_focused);
+        assert!(app.handle_command_shortcut("f", true));
+        assert!(app.in_chat_search_open);
+        assert!(!app.search_focused);
+        assert!(app.handle_command_shortcut("m", true));
+        assert!(app.media_drawer_open);
+        assert!(app.handle_command_shortcut(",", false));
+        assert!(app.preferences_open);
+        assert!(app.handle_command_shortcut("/", false));
+        assert!(app.shortcuts_open);
+
+        assert!(app.handle_command_shortcut("1", false));
+        let active_chat_id = app.controller.active_chat_id.clone().unwrap();
+        assert!(app.handle_command_shortcut("a", true));
+        assert!(
+            app.controller
+                .archived_chats()
+                .unwrap()
+                .iter()
+                .any(|chat| chat.id == active_chat_id)
+        );
     }
 }
