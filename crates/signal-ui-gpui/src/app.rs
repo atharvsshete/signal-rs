@@ -1,0 +1,1015 @@
+use std::collections::BTreeMap;
+
+use gpui::{Context, FocusHandle, KeyDownEvent, SharedString, Window, div, img, prelude::*, px};
+use signal_core::{
+    ActivePicker, AppController, Chat, EmojiCategory, Message as CoreMessage, MessageBody,
+    QUICK_REACTIONS, Rgb, generate_sample_png,
+};
+use tempfile::TempDir;
+
+use crate::theme::{GpuiAmoledTheme, to_gpui_color};
+
+pub struct SignalGpuiApp {
+    pub controller: AppController,
+    _media_dir: TempDir,
+    focus_handle: Option<FocusHandle>,
+    search_focused: bool,
+}
+
+impl SignalGpuiApp {
+    pub fn new_demo(cx: Option<&mut Context<Self>>) -> Self {
+        let media_dir = TempDir::new().expect("create temp media dir");
+        let controller =
+            AppController::with_demo_data(media_dir.path()).expect("init demo signal-core");
+        let focus_handle = cx.map(|c| c.focus_handle());
+        Self {
+            controller,
+            _media_dir: media_dir,
+            focus_handle,
+            search_focused: false,
+        }
+    }
+
+    pub fn amoled_theme(&self) -> GpuiAmoledTheme {
+        GpuiAmoledTheme::from(&self.controller.palette)
+    }
+
+    pub fn select_chat(&mut self, chat_id: &str) {
+        let _ = self.controller.select_chat(chat_id);
+        self.search_focused = false;
+    }
+
+    pub fn send_composer(&mut self) {
+        if let Err(err) = self.controller.send_current_composer() {
+            self.controller.status_banner = Some(err.to_string());
+        }
+    }
+
+    pub fn attach_sample_picture(&mut self) {
+        if let Ok(bytes) = generate_sample_png(320, 180, (44, 107, 237))
+            && let Err(err) =
+                self.controller
+                    .attach_picture_bytes(&bytes, "amoled-gpui-shot.png", None)
+        {
+            self.controller.status_banner = Some(err.to_string());
+        }
+    }
+
+    pub fn send_sticker(&mut self, pack_id: &str, sticker_id: &str) {
+        if let Err(err) = self.controller.send_sticker(pack_id, sticker_id) {
+            self.controller.status_banner = Some(err.to_string());
+        }
+    }
+
+    pub fn toggle_reaction(&mut self, message_id: &str, emoji: &str) {
+        if let Err(err) = self.controller.toggle_reaction(message_id, emoji) {
+            self.controller.status_banner = Some(err.to_string());
+        }
+    }
+
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        if self.search_focused {
+            match key {
+                "backspace" => {
+                    let mut q = self.controller.search_query.clone();
+                    q.pop();
+                    let _ = self.controller.set_search_query(q);
+                }
+                "escape" => {
+                    let _ = self.controller.set_search_query("");
+                    self.search_focused = false;
+                }
+                _ => {
+                    if let Some(ch) = &event.keystroke.key_char {
+                        let mut q = self.controller.search_query.clone();
+                        q.push_str(ch);
+                        let _ = self.controller.set_search_query(q);
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        match key {
+            "enter" => {
+                self.send_composer();
+            }
+            "backspace" => {
+                self.controller.composer_text.pop();
+            }
+            "escape" => {
+                self.controller.active_picker = ActivePicker::None;
+            }
+            _ => {
+                if let Some(ch) = &event.keystroke.key_char {
+                    self.controller.composer_text.push_str(ch);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_sidebar(&self, theme: GpuiAmoledTheme, cx: &mut Context<Self>) -> impl IntoElement {
+        let unread_total = self.controller.total_unread_count().unwrap_or(0);
+        let chats = self.controller.chats().unwrap_or_default();
+        let has_search = !self.controller.search_query.trim().is_empty();
+
+        let search_placeholder: SharedString = if self.controller.search_query.is_empty() {
+            "Search messages (FTS5)...".into()
+        } else {
+            self.controller.search_query.clone().into()
+        };
+
+        let mut list = div().flex().flex_col().gap_2().flex_1().overflow_hidden();
+
+        if has_search {
+            if self.controller.search_results.is_empty() {
+                list = list.child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.text_muted)
+                        .child("No matching messages"),
+                );
+            } else {
+                for (idx, hit) in self.controller.search_results.iter().enumerate() {
+                    let chat_id = hit.chat_id.clone();
+                    list = list.child(
+                        div()
+                            .id(("search-hit", idx))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .p_2()
+                            .rounded_md()
+                            .bg(theme.surface_2)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_chat(&chat_id);
+                                let _ = this.controller.set_search_query("");
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.accent_signal_blue)
+                                    .child(format!("{} • {}", hit.chat_title, hit.sender_name)),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme.text_primary)
+                                    .child(hit.snippet.clone()),
+                            ),
+                    );
+                }
+            }
+        } else {
+            for (idx, chat) in chats.into_iter().enumerate() {
+                list = list.child(self.render_chat_row(idx, chat, theme, cx));
+            }
+        }
+
+        div()
+            .w(px(300.0))
+            .h_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_3()
+            .bg(theme.surface_1)
+            .border_r_1()
+            .border_color(theme.border_subtle)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_lg()
+                            .text_color(theme.text_primary)
+                            .child("signal-rs"),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(theme.accent_signal_blue)
+                            .text_xs()
+                            .text_color(theme.text_on_accent)
+                            .child(if unread_total > 0 {
+                                format!("AMOLED • {unread_total}")
+                            } else {
+                                "AMOLED".to_string()
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("fts5-search-bar")
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(theme.surface_2)
+                    .border_1()
+                    .border_color(if self.search_focused {
+                        theme.accent_signal_blue
+                    } else {
+                        theme.border_subtle
+                    })
+                    .text_sm()
+                    .text_color(if self.controller.search_query.is_empty() {
+                        theme.text_muted
+                    } else {
+                        theme.text_primary
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.search_focused = true;
+                        cx.notify();
+                    }))
+                    .child(search_placeholder),
+            )
+            .child(list)
+    }
+
+    fn render_chat_row(
+        &self,
+        idx: usize,
+        chat: Chat,
+        theme: GpuiAmoledTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let is_active = self.controller.active_chat_id.as_deref() == Some(chat.id.as_str());
+        let avatar_color = Rgb::from_hex(&chat.avatar_hex)
+            .map(to_gpui_color)
+            .unwrap_or(theme.accent_signal_blue);
+        let preview = chat
+            .last_message_preview
+            .clone()
+            .unwrap_or_else(|| "No messages yet".to_string());
+        let chat_id = chat.id.clone();
+
+        let mut title_row = div().flex().items_center().justify_between().child(
+            div()
+                .text_sm()
+                .text_color(theme.text_primary)
+                .child(chat.title.clone()),
+        );
+
+        if chat.unread_count > 0 {
+            title_row = title_row.child(
+                div()
+                    .px_2()
+                    .rounded_md()
+                    .bg(theme.accent_signal_blue)
+                    .text_xs()
+                    .text_color(theme.text_on_accent)
+                    .child(chat.unread_count.to_string()),
+            );
+        }
+
+        div()
+            .id(("chat-row", idx))
+            .flex()
+            .items_center()
+            .gap_3()
+            .p_2()
+            .rounded_lg()
+            .bg(if is_active {
+                theme.surface_3
+            } else {
+                theme.surface_1
+            })
+            .border_1()
+            .border_color(if is_active {
+                theme.accent_signal_blue
+            } else {
+                theme.surface_1
+            })
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.select_chat(&chat_id);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .size(px(36.0))
+                    .rounded_full()
+                    .bg(avatar_color)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .text_color(theme.text_on_accent)
+                    .child(chat.initials()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .overflow_hidden()
+                    .child(title_row)
+                    .child(div().text_xs().text_color(theme.text_secondary).child(
+                        if chat.is_group() {
+                            format!("Group • {preview}")
+                        } else {
+                            preview
+                        },
+                    )),
+            )
+    }
+
+    fn render_message_bubble(
+        &self,
+        idx: usize,
+        msg: CoreMessage,
+        theme: GpuiAmoledTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let msg_id = msg.id.clone();
+
+        let mut bubble = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .max_w(px(440.0))
+            .p_3()
+            .rounded_xl();
+
+        if matches!(msg.body, MessageBody::Sticker(_)) {
+            bubble = bubble.bg(theme.canvas);
+        } else if msg.is_outgoing {
+            bubble = bubble.bg(theme.bubble_outgoing);
+        } else {
+            bubble = bubble
+                .bg(theme.bubble_incoming)
+                .border_1()
+                .border_color(theme.border_subtle);
+        }
+
+        if !msg.is_outgoing {
+            bubble = bubble.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.accent_signal_blue)
+                    .child(msg.sender_name.clone()),
+            );
+        }
+
+        match &msg.body {
+            MessageBody::Text(body) => {
+                bubble = bubble.child(
+                    div()
+                        .text_sm()
+                        .text_color(if msg.is_outgoing {
+                            theme.text_on_accent
+                        } else {
+                            theme.text_primary
+                        })
+                        .child(body.clone()),
+                );
+            }
+            MessageBody::Picture(pic) => {
+                let img_path = self.controller.media.path_for(&pic.hash, pic.format);
+                let mut pic_col = div().flex().flex_col().gap_2();
+                if img_path.is_file() {
+                    pic_col = pic_col.child(img(img_path).w(px(240.0)).h(px(135.0)).rounded_md());
+                }
+                if let Some(caption) = &pic.caption {
+                    pic_col = pic_col.child(
+                        div()
+                            .text_sm()
+                            .text_color(if msg.is_outgoing {
+                                theme.text_on_accent
+                            } else {
+                                theme.text_primary
+                            })
+                            .child(caption.clone()),
+                    );
+                }
+                pic_col = pic_col.child(
+                    div()
+                        .text_xs()
+                        .text_color(if msg.is_outgoing {
+                            theme.text_on_accent
+                        } else {
+                            theme.text_secondary
+                        })
+                        .child(format!(
+                            "{} • {}×{} {}",
+                            pic.filename,
+                            pic.width,
+                            pic.height,
+                            pic.format.display_name()
+                        )),
+                );
+                bubble = bubble.child(pic_col);
+            }
+            MessageBody::Sticker(sticker) => {
+                let accent = Rgb::from_hex(&sticker.accent_hex)
+                    .map(to_gpui_color)
+                    .unwrap_or(theme.accent_signal_blue);
+                bubble = bubble.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_1()
+                        .px_4()
+                        .py_3()
+                        .rounded_xl()
+                        .bg(theme.surface_2)
+                        .border_1()
+                        .border_color(accent)
+                        .child(div().text_2xl().child(sticker.emoji.clone()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.text_primary)
+                                .child(sticker.label.clone()),
+                        ),
+                );
+            }
+        }
+
+        bubble = bubble.child(
+            div()
+                .text_xs()
+                .text_color(if msg.is_outgoing {
+                    theme.text_on_accent
+                } else {
+                    theme.text_muted
+                })
+                .child(msg.status.glyph()),
+        );
+
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for r in &msg.reactions {
+            *counts.entry(r.emoji.clone()).or_insert(0) += 1;
+        }
+        let mut reactions_row = div().flex().items_center().gap_1();
+        for (r_idx, (emoji, count)) in counts.into_iter().enumerate() {
+            let label = if count > 1 {
+                format!("{emoji} {count}")
+            } else {
+                emoji.clone()
+            };
+            let target_id = msg_id.clone();
+            let emoji_clone = emoji.clone();
+            reactions_row = reactions_row.child(
+                div()
+                    .id(("rx", idx * 100 + r_idx))
+                    .px_2()
+                    .py_0p5()
+                    .rounded_lg()
+                    .bg(theme.surface_2)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .text_xs()
+                    .text_color(theme.text_primary)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_reaction(&target_id, &emoji_clone);
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+
+        let open_rx_id = msg_id.clone();
+        reactions_row = reactions_row.child(
+            div()
+                .id(("add-rx", idx))
+                .px_2()
+                .py_0p5()
+                .rounded_lg()
+                .bg(theme.surface_1)
+                .border_1()
+                .border_color(theme.border_subtle)
+                .text_xs()
+                .text_color(theme.text_secondary)
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.controller.set_active_picker(ActivePicker::Reaction {
+                        message_id: open_rx_id.clone(),
+                    });
+                    cx.notify();
+                }))
+                .child("+"),
+        );
+
+        let mut stack = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(bubble)
+            .child(reactions_row);
+
+        if matches!(&self.controller.active_picker, ActivePicker::Reaction { message_id } if message_id == &msg_id)
+        {
+            let mut quick_bar = div().flex().gap_1();
+            for (q_idx, emoji) in QUICK_REACTIONS.iter().enumerate() {
+                let target_id = msg_id.clone();
+                let emoji_str = (*emoji).to_string();
+                quick_bar = quick_bar.child(
+                    div()
+                        .id(("qrx", idx * 100 + q_idx))
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(theme.surface_2)
+                        .border_1()
+                        .border_color(theme.border_strong)
+                        .text_sm()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_reaction(&target_id, &emoji_str);
+                            cx.notify();
+                        }))
+                        .child(*emoji),
+                );
+            }
+            stack = stack.child(quick_bar);
+        }
+
+        let wrapper = div().w_full().flex();
+        if msg.is_outgoing {
+            wrapper.justify_end().child(stack)
+        } else {
+            wrapper.justify_start().child(stack)
+        }
+    }
+
+    fn render_picker(
+        &self,
+        theme: GpuiAmoledTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        match &self.controller.active_picker {
+            ActivePicker::Emoji => {
+                let mut tabs = div().flex().gap_1();
+                for (idx, cat) in EmojiCategory::ALL.iter().enumerate() {
+                    let active = self.controller.emoji_category == *cat;
+                    let cat_val = *cat;
+                    tabs = tabs.child(
+                        div()
+                            .id(("ecat", idx))
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(if active {
+                                theme.accent_signal_blue
+                            } else {
+                                theme.surface_3
+                            })
+                            .text_xs()
+                            .text_color(theme.text_primary)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.controller.emoji_category = cat_val;
+                                cx.notify();
+                            }))
+                            .child(format!("{} {}", cat.icon(), cat.label())),
+                    );
+                }
+
+                let entries = self
+                    .controller
+                    .emojis
+                    .by_category(self.controller.emoji_category);
+                let mut grid = div().flex().gap_2();
+                for (idx, entry) in entries.into_iter().take(12).enumerate() {
+                    let glyph = entry.glyph.to_string();
+                    grid = grid.child(
+                        div()
+                            .id(("emoji", idx))
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(theme.surface_1)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .text_lg()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.controller.append_emoji_to_composer(&glyph);
+                                cx.notify();
+                            }))
+                            .child(entry.glyph),
+                    );
+                }
+
+                Some(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .px_4()
+                        .py_2()
+                        .bg(theme.surface_2)
+                        .border_t_1()
+                        .border_color(theme.border_subtle)
+                        .child(tabs)
+                        .child(grid),
+                )
+            }
+            ActivePicker::Sticker => {
+                let mut tabs = div().flex().gap_2();
+                for (idx, pack) in self.controller.stickers.packs().iter().enumerate() {
+                    let active = pack.id == self.controller.selected_sticker_pack_id;
+                    let pid = pack.id.clone();
+                    tabs = tabs.child(
+                        div()
+                            .id(("spack", idx))
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(if active {
+                                theme.accent_signal_blue
+                            } else {
+                                theme.surface_3
+                            })
+                            .text_xs()
+                            .text_color(theme.text_primary)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.controller.selected_sticker_pack_id = pid.clone();
+                                cx.notify();
+                            }))
+                            .child(pack.title.clone()),
+                    );
+                }
+
+                let mut grid = div().flex().gap_2();
+                if let Some(pack) = self
+                    .controller
+                    .stickers
+                    .get_pack(&self.controller.selected_sticker_pack_id)
+                {
+                    for (idx, sticker) in pack.stickers.iter().enumerate() {
+                        let pid = pack.id.clone();
+                        let sid = sticker.id.clone();
+                        let accent = Rgb::from_hex(&sticker.accent_hex)
+                            .map(to_gpui_color)
+                            .unwrap_or(theme.accent_signal_blue);
+                        grid = grid.child(
+                            div()
+                                .id(("stk", idx))
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap_1()
+                                .px_3()
+                                .py_2()
+                                .rounded_lg()
+                                .bg(theme.surface_1)
+                                .border_1()
+                                .border_color(accent)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.send_sticker(&pid, &sid);
+                                    cx.notify();
+                                }))
+                                .child(div().text_xl().child(sticker.emoji.clone()))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.text_primary)
+                                        .child(sticker.label.clone()),
+                                ),
+                        );
+                    }
+                }
+
+                Some(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .px_4()
+                        .py_2()
+                        .bg(theme.surface_2)
+                        .border_t_1()
+                        .border_color(theme.border_subtle)
+                        .child(tabs)
+                        .child(grid),
+                )
+            }
+            ActivePicker::None | ActivePicker::Reaction { .. } => None,
+        }
+    }
+}
+
+impl Render for SignalGpuiApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.amoled_theme();
+        let active_chat = self.controller.active_chat().ok().flatten();
+        let messages = self.controller.active_messages().unwrap_or_default();
+
+        let header = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px_4()
+            .py_3()
+            .bg(theme.surface_1)
+            .border_b_1()
+            .border_color(theme.border_subtle)
+            .child(match active_chat {
+                Some(chat) => {
+                    let is_group = chat.is_group();
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_base()
+                                .text_color(theme.text_primary)
+                                .child(chat.title),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.text_secondary)
+                                .child(format!(
+                                    "{} • {}",
+                                    if is_group {
+                                        "Encrypted Group"
+                                    } else {
+                                        "Encrypted Direct Chat"
+                                    },
+                                    self.controller.service.backend_name()
+                                )),
+                        )
+                }
+                None => div()
+                    .text_sm()
+                    .text_color(theme.text_secondary)
+                    .child("Select a conversation"),
+            })
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.accent_signal_blue)
+                    .child("🔒 E2EE"),
+            );
+
+        let mut feed = div()
+            .flex_1()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .bg(theme.canvas)
+            .overflow_hidden();
+
+        for (idx, msg) in messages.into_iter().enumerate() {
+            feed = feed.child(self.render_message_bubble(idx, msg, theme, cx));
+        }
+
+        let mut main_pane = div()
+            .flex_1()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(theme.canvas)
+            .child(header)
+            .child(feed);
+
+        if let Some(banner) = &self.controller.status_banner {
+            let mut bar = div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px_4()
+                .py_2()
+                .bg(theme.surface_2)
+                .border_t_1()
+                .border_color(theme.border_subtle)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.text_primary)
+                        .child(banner.clone()),
+                );
+            if self.controller.pending_picture.is_some() {
+                bar = bar.child(
+                    div()
+                        .id("clear-pending-pic")
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(theme.surface_3)
+                        .text_xs()
+                        .text_color(theme.danger)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.controller.clear_pending_picture();
+                            cx.notify();
+                        }))
+                        .child("Remove"),
+                );
+            }
+            main_pane = main_pane.child(bar);
+        }
+
+        if let Some(picker) = self.render_picker(theme, cx) {
+            main_pane = main_pane.child(picker);
+        }
+
+        let composer_display: SharedString = if self.controller.composer_text.is_empty() {
+            "Type a Signal message (Enter to send)...".into()
+        } else {
+            self.controller.composer_text.clone().into()
+        };
+
+        let composer = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_4()
+            .py_3()
+            .bg(theme.surface_2)
+            .border_t_1()
+            .border_color(theme.border_subtle)
+            .child(
+                div()
+                    .id("btn-attach-pic")
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(theme.surface_3)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.attach_sample_picture();
+                        cx.notify();
+                    }))
+                    .child("📷"),
+            )
+            .child(
+                div()
+                    .id("btn-emoji-picker")
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(if self.controller.active_picker == ActivePicker::Emoji {
+                        theme.accent_signal_blue
+                    } else {
+                        theme.surface_3
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.controller.set_active_picker(ActivePicker::Emoji);
+                        cx.notify();
+                    }))
+                    .child("😀"),
+            )
+            .child(
+                div()
+                    .id("btn-sticker-picker")
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(if self.controller.active_picker == ActivePicker::Sticker {
+                        theme.accent_signal_blue
+                    } else {
+                        theme.surface_3
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.controller.set_active_picker(ActivePicker::Sticker);
+                        cx.notify();
+                    }))
+                    .child("🏷️"),
+            )
+            .child(
+                div()
+                    .id("composer-input")
+                    .flex_1()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(theme.surface_1)
+                    .border_1()
+                    .border_color(if !self.search_focused {
+                        theme.border_strong
+                    } else {
+                        theme.border_subtle
+                    })
+                    .text_sm()
+                    .text_color(if self.controller.composer_text.is_empty() {
+                        theme.text_muted
+                    } else {
+                        theme.text_primary
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.search_focused = false;
+                        cx.notify();
+                    }))
+                    .child(composer_display),
+            )
+            .child(
+                div()
+                    .id("btn-send")
+                    .px_4()
+                    .py_2()
+                    .rounded_md()
+                    .bg(theme.accent_signal_blue)
+                    .text_sm()
+                    .text_color(theme.text_on_accent)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.send_composer();
+                        cx.notify();
+                    }))
+                    .child("Send"),
+            );
+
+        main_pane = main_pane.child(composer);
+
+        let mut root = div()
+            .size_full()
+            .flex()
+            .bg(theme.canvas)
+            .text_color(theme.text_primary)
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .child(self.render_sidebar(theme, cx))
+            .child(main_pane);
+
+        if let Some(handle) = &self.focus_handle {
+            root = root.track_focus(handle);
+        }
+
+        root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpui_app_amoled_theme_and_state_transitions() {
+        let mut app = SignalGpuiApp::new_demo(None);
+        let theme = app.amoled_theme();
+
+        // True #000000 pure black canvas
+        assert_eq!(theme.canvas, gpui::rgb(0x000000));
+        assert_eq!(theme.accent_signal_blue, gpui::rgb(0x2C6BED));
+
+        // Composer + emoji + send
+        app.controller.set_composer_text("Hello GPUI ");
+        app.controller.append_emoji_to_composer("⚡");
+        app.send_composer();
+        let msgs = app.controller.active_messages().unwrap();
+        assert!(matches!(
+            msgs.last().unwrap().body,
+            MessageBody::Text(ref t) if t == "Hello GPUI ⚡"
+        ));
+
+        // Picture attachment & send
+        app.attach_sample_picture();
+        assert!(app.controller.pending_picture.is_some());
+        app.send_composer();
+        let msgs = app.controller.active_messages().unwrap();
+        assert!(matches!(msgs.last().unwrap().body, MessageBody::Picture(_)));
+
+        // Sticker send
+        app.send_sticker("signal-privacy-vibes", "priv-rust");
+        let msgs = app.controller.active_messages().unwrap();
+        assert!(matches!(msgs.last().unwrap().body, MessageBody::Sticker(_)));
+
+        // Reaction toggle
+        let last_id = msgs.last().unwrap().id.clone();
+        app.toggle_reaction(&last_id, "🦀");
+        let updated = app.controller.store.get_message(&last_id).unwrap().unwrap();
+        assert!(updated.reactions.iter().any(|r| r.emoji == "🦀"));
+
+        // Selecting unread group chat clears unread badge
+        app.select_chat("chat-rust-devs");
+        assert_eq!(
+            app.controller.active_chat().unwrap().unwrap().unread_count,
+            0
+        );
+    }
+}
