@@ -7,7 +7,8 @@ use futures::{StreamExt, channel::oneshot, future, pin_mut};
 use presage::Manager;
 use presage::libsignal_service::configuration::SignalServers;
 use presage::libsignal_service::content::{
-    Content, ContentBody, DataMessage, Reaction, SyncMessage,
+    AttachmentPointer, AttachmentPointerFlags, Content, ContentBody, DataMessage, Reaction,
+    SyncMessage,
 };
 use presage::libsignal_service::proto::sync_message::Content as SyncContent;
 use presage::libsignal_service::protocol::ServiceId;
@@ -15,13 +16,16 @@ use presage::libsignal_service::sender::AttachmentSpec;
 use presage::manager::Registered;
 use presage::model::identity::OnNewIdentity;
 use presage::model::messages::Received;
+use presage::proto::data_message::Quote;
 use presage::proto::{EditMessage, ReceiptMessage, TypingMessage, receipt_message, typing_message};
 use presage::store::{ContentsStore, Thread};
 use presage_store_sqlite::SqliteStore;
 use qrcode::{Color, QrCode};
 use signal_core::{
-    Chat, ChatKind, Contact, DeliveryStatus, IncomingEvent, Message, MessageBody, SyncDelta,
+    Chat, ChatKind, Contact, DeliveryStatus, IncomingEvent, MediaStore, Message, MessageBody,
+    ReplyQuote, SyncDelta, VoiceNoteAttachment,
 };
+use uuid::Uuid;
 
 pub const DM_CHAT_PREFIX: &str = "sig-dm:";
 pub const GROUP_CHAT_PREFIX: &str = "sig-grp:";
@@ -139,6 +143,14 @@ pub struct PresageBridge {
 
 impl PresageBridge {
     pub fn spawn(db_path: PathBuf, passphrase: Option<String>) -> Self {
+        Self::spawn_with_media(db_path, None, passphrase)
+    }
+
+    pub fn spawn_with_media(
+        db_path: PathBuf,
+        media_dir: Option<PathBuf>,
+        passphrase: Option<String>,
+    ) -> Self {
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::channel();
         let status = Arc::new(Mutex::new(PresageStatus::default()));
@@ -162,7 +174,7 @@ impl PresageBridge {
                 };
                 let local = tokio::task::LocalSet::new();
                 rt.block_on(local.run_until(Box::pin(worker_loop(
-                    db_path, passphrase, cmd_rx, event_tx, status_bg,
+                    db_path, media_dir, passphrase, cmd_rx, event_tx, status_bg,
                 ))));
             })
             .expect("spawn signal-presage worker thread");
@@ -323,6 +335,7 @@ async fn dispatch_content(
 
 async fn worker_loop(
     db_path: PathBuf,
+    media_dir: Option<PathBuf>,
     passphrase: Option<String>,
     mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<PresageCommand>,
     event_tx: mpsc::Sender<PresageEvent>,
@@ -337,7 +350,7 @@ async fn worker_loop(
             _ = live_poll.tick(), if manager.is_some() => {
                 if let Some(mgr) = manager.as_mut() {
                     let aci = mgr.registration_data().service_ids.aci.to_string();
-                    drain_pending_queue(mgr, &aci, &mut cursor, &event_tx).await;
+                    drain_pending_queue(mgr, &aci, media_dir.as_deref(), &mut cursor, &event_tx).await;
                 }
             }
             maybe_cmd = cmd_rx.recv() => {
@@ -369,7 +382,14 @@ async fn worker_loop(
                                     if let Some(delta) = export_contacts_and_groups(&mgr, &mut cursor).await {
                                         let _ = event_tx.send(PresageEvent::Delta(delta));
                                     }
-                                    drain_pending_queue(&mut mgr, &aci, &mut cursor, &event_tx).await;
+                                    drain_pending_queue(
+                                        &mut mgr,
+                                        &aci,
+                                        media_dir.as_deref(),
+                                        &mut cursor,
+                                        &event_tx,
+                                    )
+                                    .await;
                                     manager = Some(mgr);
                                 }
                                 Err(_) => {
@@ -440,7 +460,14 @@ async fn worker_loop(
                                 if let Some(delta) = export_contacts_and_groups(&mgr, &mut cursor).await {
                                     let _ = event_tx.send(PresageEvent::Delta(delta));
                                 }
-                                drain_pending_queue(&mut mgr, &aci, &mut cursor, &event_tx).await;
+                                drain_pending_queue(
+                                    &mut mgr,
+                                    &aci,
+                                    media_dir.as_deref(),
+                                    &mut cursor,
+                                    &event_tx,
+                                )
+                                .await;
                                 manager = Some(mgr);
                             }
                             Err(err) => {
@@ -456,7 +483,14 @@ async fn worker_loop(
                             if let Some(delta) = export_contacts_and_groups(mgr, &mut cursor).await {
                                 let _ = event_tx.send(PresageEvent::Delta(delta));
                             }
-                            drain_pending_queue(mgr, &aci, &mut cursor, &event_tx).await;
+                            drain_pending_queue(
+                                mgr,
+                                &aci,
+                                media_dir.as_deref(),
+                                &mut cursor,
+                                &event_tx,
+                            )
+                            .await;
                         }
                     }
                     PresageCommand::SendText { chat_id, text } => {
@@ -664,31 +698,267 @@ async fn export_contacts_and_groups(
     Some(delta)
 }
 
+pub fn is_voice_note_pointer(ptr: &AttachmentPointer) -> bool {
+    ptr.flags.unwrap_or(0) & (AttachmentPointerFlags::VoiceMessage as u32) != 0
+}
+
+pub fn quote_to_reply_quote(quote: &Quote, self_aci: &str) -> Option<ReplyQuote> {
+    let target_ts = quote.id?;
+    let author_sid = quote
+        .author_aci
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            quote
+                .author_aci_binary
+                .as_deref()
+                .and_then(|bytes| Uuid::from_slice(bytes).ok())
+                .map(|uuid| uuid.to_string())
+        });
+
+    let message_id = match author_sid.as_deref() {
+        Some(sid) => format!("sig-{sid}-{target_ts}"),
+        None => format!("sig-unknown-{target_ts}"),
+    };
+    let sender_name = match author_sid.as_deref() {
+        Some(sid) if sid == self_aci => "You".to_string(),
+        Some(sid) => sid.to_string(),
+        None => "Unknown".to_string(),
+    };
+    let preview_text = quote
+        .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            quote.attachments.first().map(|att| {
+                if let Some(name) = att
+                    .file_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    format!("📎 {name}")
+                } else if let Some(ct) = att.content_type.as_deref() {
+                    let ct = ct.to_ascii_lowercase();
+                    if ct.starts_with("image/") {
+                        "📷 Photo".to_string()
+                    } else if ct.starts_with("audio/") {
+                        "🎤 Voice note".to_string()
+                    } else {
+                        "📎 Attachment".to_string()
+                    }
+                } else {
+                    "📎 Attachment".to_string()
+                }
+            })
+        })
+        .unwrap_or_else(|| "(quoted message)".to_string());
+
+    Some(ReplyQuote {
+        message_id,
+        sender_name,
+        preview_text,
+    })
+}
+
+fn sanitized_attachment_filename(
+    ptr: &AttachmentPointer,
+    is_voice_note: bool,
+    mime_type: &str,
+) -> String {
+    if let Some(name) = ptr
+        .file_name
+        .as_deref()
+        .and_then(|raw| Path::new(raw.trim()).file_name())
+        .and_then(|base| base.to_str())
+        .filter(|s| !s.is_empty())
+    {
+        return name.to_string();
+    }
+    if is_voice_note {
+        return "voice-note.ogg".to_string();
+    }
+    match mime_type.to_ascii_lowercase().as_str() {
+        "image/png" => "image.png",
+        "image/jpeg" | "image/jpg" => "image.jpg",
+        "image/webp" => "image.webp",
+        "image/gif" => "image.gif",
+        "application/pdf" => "document.pdf",
+        "audio/ogg" | "audio/opus" => "audio.ogg",
+        "audio/mpeg" => "audio.mp3",
+        "audio/mp4" | "audio/aac" | "audio/x-m4a" => "audio.m4a",
+        _ => "attachment",
+    }
+    .to_string()
+}
+
+pub fn store_incoming_attachment(
+    media_store: &MediaStore,
+    ptr: &AttachmentPointer,
+    bytes: &[u8],
+    fallback_caption: Option<String>,
+) -> Result<MessageBody, String> {
+    let is_voice_note = is_voice_note_pointer(ptr);
+    let mime_type = ptr
+        .content_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if is_voice_note {
+            "audio/ogg"
+        } else {
+            "application/octet-stream"
+        });
+    let filename = sanitized_attachment_filename(ptr, is_voice_note, mime_type);
+
+    if is_voice_note {
+        let file = media_store
+            .store_generic_file(bytes, filename, mime_type)
+            .map_err(|err| format!("failed to store voice note: {err}"))?;
+        return Ok(MessageBody::VoiceNote(VoiceNoteAttachment {
+            hash: file.hash,
+            filename: file.filename,
+            duration_secs: 0,
+            size_bytes: file.size_bytes,
+            waveform: Vec::new(),
+        }));
+    }
+
+    let try_image = {
+        let lower = mime_type.to_ascii_lowercase();
+        lower.starts_with("image/") || lower == "application/octet-stream"
+    };
+    if try_image {
+        let caption = ptr
+            .caption
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                fallback_caption
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
+        if let Ok(mut pic) = media_store.store_picture(bytes, filename.clone(), caption) {
+            if ptr.file_name.is_none() && pic.filename == "attachment" {
+                pic.filename = format!("image.{}", pic.format.extension());
+            }
+            return Ok(MessageBody::Picture(pic));
+        }
+    }
+
+    let file = media_store
+        .store_generic_file(bytes, filename, mime_type)
+        .map_err(|err| format!("failed to store attachment file: {err}"))?;
+    Ok(MessageBody::File(file))
+}
+
+async fn download_data_message_attachments(
+    manager: &Manager<SqliteStore, Registered>,
+    media_store: &MediaStore,
+    dm: &DataMessage,
+    event_tx: &mpsc::Sender<PresageEvent>,
+) -> Vec<(MessageBody, bool)> {
+    let mut downloaded = Vec::new();
+    let body_text = dm.body.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let mut body_consumed = false;
+
+    for ptr in &dm.attachments {
+        let bytes = match manager.get_attachment(ptr).await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let _ = event_tx.send(PresageEvent::Error(format!(
+                    "Attachment download failed: {err}"
+                )));
+                continue;
+            }
+        };
+        let has_ptr_caption = ptr.caption.as_deref().is_some_and(|c| !c.trim().is_empty());
+        let fallback_caption = if !body_consumed && !has_ptr_caption {
+            body_text.map(str::to_string)
+        } else {
+            None
+        };
+        match store_incoming_attachment(media_store, ptr, &bytes, fallback_caption.clone()) {
+            Ok(body) => {
+                let consumed = fallback_caption.is_some()
+                    && matches!(&body, MessageBody::Picture(pic) if pic.caption.is_some());
+                if consumed {
+                    body_consumed = true;
+                }
+                downloaded.push((body, consumed));
+            }
+            Err(err) => {
+                let _ = event_tx.send(PresageEvent::Error(err));
+            }
+        }
+    }
+
+    downloaded
+}
+
 async fn drain_pending_queue(
     manager: &mut Manager<SqliteStore, Registered>,
     self_aci: &str,
+    media_dir: Option<&Path>,
     cursor: &mut u64,
     event_tx: &mpsc::Sender<PresageEvent>,
 ) {
-    let Ok(messages) = manager.receive_messages().await else {
-        return;
-    };
-    pin_mut!(messages);
+    let mut media_store: Option<MediaStore> = None;
+    let mut pending_contents: Vec<Box<Content>> = Vec::new();
+
+    {
+        let Ok(messages) = manager.receive_messages().await else {
+            return;
+        };
+        pin_mut!(messages);
+
+        while let Some(item) = messages.next().await {
+            match item {
+                Received::QueueEmpty => break,
+                Received::Content(content) => pending_contents.push(content),
+                Received::DecryptionError(_) => {}
+            }
+        }
+    }
 
     let mut delta = SyncDelta {
         next_cursor: *cursor,
         ..Default::default()
     };
 
-    while let Some(item) = messages.next().await {
-        match item {
-            Received::QueueEmpty => break,
-            Received::Content(content) => {
-                for ev in content_to_incoming_events(&content, self_aci) {
-                    delta.events.push(ev);
+    for content in pending_contents {
+        let attachments = match (&content.body, media_dir) {
+            (ContentBody::DataMessage(dm), Some(dir))
+                if !dm.attachments.is_empty() && dm.reaction.is_none() =>
+            {
+                if media_store.is_none() {
+                    match MediaStore::new(dir) {
+                        Ok(store) => media_store = Some(store),
+                        Err(err) => {
+                            let _ = event_tx.send(PresageEvent::Error(format!(
+                                "Failed to open media store: {err}"
+                            )));
+                        }
+                    }
+                }
+                if let Some(store) = media_store.as_ref() {
+                    download_data_message_attachments(manager, store, dm, event_tx).await
+                } else {
+                    Vec::new()
                 }
             }
-            Received::DecryptionError(_) => {}
+            _ => Vec::new(),
+        };
+        for ev in content_to_incoming_events_with_attachments(&content, self_aci, &attachments) {
+            delta.events.push(ev);
         }
     }
 
@@ -699,7 +969,15 @@ async fn drain_pending_queue(
     }
 }
 
-fn content_to_incoming_events(content: &Content, self_aci: &str) -> Vec<IncomingEvent> {
+pub fn content_to_incoming_events(content: &Content, self_aci: &str) -> Vec<IncomingEvent> {
+    content_to_incoming_events_with_attachments(content, self_aci, &[])
+}
+
+pub fn content_to_incoming_events_with_attachments(
+    content: &Content,
+    self_aci: &str,
+    attachments: &[(MessageBody, bool)],
+) -> Vec<IncomingEvent> {
     let Ok(thread) = Thread::try_from(content) else {
         return Vec::new();
     };
@@ -728,39 +1006,84 @@ fn content_to_incoming_events(content: &Content, self_aci: &str) -> Vec<Incoming
                     timestamp_ms: timestamp,
                 }];
             }
-            let Some(text) = dm.body.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
-                return Vec::new();
-            };
+
             let is_outgoing = sender_sid == self_aci;
-            vec![IncomingEvent::MessageReceived(Message {
-                id: format!("sig-{sender_sid}-{timestamp}"),
-                chat_id,
-                sender_id: if is_outgoing {
-                    "me".into()
+            let sender_id = if is_outgoing {
+                "me".into()
+            } else {
+                format!("sig-user:{sender_sid}")
+            };
+            let sender_name = if is_outgoing {
+                "You".into()
+            } else {
+                sender_sid.clone()
+            };
+            let status = if is_outgoing {
+                DeliveryStatus::Delivered
+            } else {
+                DeliveryStatus::Read
+            };
+            let reply_to = dm
+                .quote
+                .as_ref()
+                .and_then(|q| quote_to_reply_quote(q, self_aci));
+            let body_text = dm.body.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let body_consumed = attachments.iter().any(|(_, consumed)| *consumed);
+
+            let mut events = Vec::new();
+            for (idx, (body, _)) in attachments.iter().enumerate() {
+                let id = if idx == 0 {
+                    format!("sig-{sender_sid}-{timestamp}")
                 } else {
-                    format!("sig-user:{sender_sid}")
-                },
-                sender_name: if is_outgoing {
-                    "You".into()
+                    format!("sig-{sender_sid}-{timestamp}-att-{idx}")
+                };
+                events.push(IncomingEvent::MessageReceived(Message {
+                    id,
+                    chat_id: chat_id.clone(),
+                    sender_id: sender_id.clone(),
+                    sender_name: sender_name.clone(),
+                    is_outgoing,
+                    body: body.clone(),
+                    reactions: Vec::new(),
+                    status,
+                    timestamp_ms: timestamp,
+                    reply_to: if idx == 0 { reply_to.clone() } else { None },
+                    edited_at_ms: None,
+                    deleted: false,
+                    expires_at_ms: None,
+                    forwarded: false,
+                    link_preview: None,
+                }));
+            }
+
+            if let Some(text) = body_text
+                && !body_consumed
+            {
+                let id = if events.is_empty() {
+                    format!("sig-{sender_sid}-{timestamp}")
                 } else {
-                    sender_sid
-                },
-                is_outgoing,
-                body: MessageBody::Text(text.to_string()),
-                reactions: Vec::new(),
-                status: if is_outgoing {
-                    DeliveryStatus::Delivered
-                } else {
-                    DeliveryStatus::Read
-                },
-                timestamp_ms: timestamp,
-                reply_to: None,
-                edited_at_ms: None,
-                deleted: false,
-                expires_at_ms: None,
-                forwarded: false,
-                link_preview: None,
-            })]
+                    format!("sig-{sender_sid}-{timestamp}-text")
+                };
+                events.push(IncomingEvent::MessageReceived(Message {
+                    id,
+                    chat_id,
+                    sender_id,
+                    sender_name,
+                    is_outgoing,
+                    body: MessageBody::Text(text.to_string()),
+                    reactions: Vec::new(),
+                    status,
+                    timestamp_ms: timestamp,
+                    reply_to: if events.is_empty() { reply_to } else { None },
+                    edited_at_ms: None,
+                    deleted: false,
+                    expires_at_ms: None,
+                    forwarded: false,
+                    link_preview: None,
+                }));
+            }
+
+            events
         }
         ContentBody::EditMessage(EditMessage {
             data_message: Some(dm),
@@ -788,7 +1111,10 @@ fn content_to_incoming_events(content: &Content, self_aci: &str) -> Vec<Incoming
                 reactions: Vec::new(),
                 status: DeliveryStatus::Delivered,
                 timestamp_ms: timestamp,
-                reply_to: None,
+                reply_to: dm
+                    .quote
+                    .as_ref()
+                    .and_then(|q| quote_to_reply_quote(q, self_aci)),
                 edited_at_ms: Some(timestamp),
                 deleted: false,
                 expires_at_ms: None,
@@ -842,7 +1168,10 @@ fn content_to_incoming_events(content: &Content, self_aci: &str) -> Vec<Incoming
                 reactions: Vec::new(),
                 status: DeliveryStatus::Delivered,
                 timestamp_ms: sent_ts,
-                reply_to: None,
+                reply_to: dm
+                    .quote
+                    .as_ref()
+                    .and_then(|q| quote_to_reply_quote(q, self_aci)),
                 edited_at_ms: None,
                 deleted: false,
                 expires_at_ms: None,
