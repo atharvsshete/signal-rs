@@ -9,7 +9,8 @@ description = "Native AMOLED Signal Desktop client built with iced 0.14"
 
 [dependencies]
 signal-core.workspace = true
-iced.workspace = true
+iced = { workspace = true, features = ["tokio"] }
 tempfile.workspace = true
 rfd.workspace = true
 chrono.workspace = true
+notify-rust = "4.19"

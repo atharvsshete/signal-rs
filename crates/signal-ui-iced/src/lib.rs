@@ -11,5 +11,6 @@ pub fn run() -> iced::Result {
     )
     .title(SignalIcedApp::title)
     .theme(SignalIcedApp::theme)
+    .subscription(SignalIcedApp::subscription)
     .run()
 }

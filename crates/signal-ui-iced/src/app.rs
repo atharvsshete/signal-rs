@@ -1,19 +1,24 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use chrono::{DateTime, Local, Utc};
 use iced::widget::{
     Column, MouseArea, Row, Space, Stack, button, column, container, image, row, scrollable, text,
     text_input,
 };
-use iced::{Alignment, Background, Color, Element, Font, Length, Task, Theme};
+use iced::{Alignment, Background, Color, Element, Font, Length, Subscription, Task, Theme};
 use signal_core::emoji::SkinTone;
 use signal_core::{
     ActivePicker, AppController, AppPaths, Chat, EmojiCategory, LinkState, Message as CoreMessage,
-    MessageBody, PictureAttachment, QUICK_REACTIONS, Rgb, SyncStatus, generate_sample_png,
+    MessageBody, NotificationEvent, PictureAttachment, QUICK_REACTIONS, Rgb, SyncStatus,
+    generate_sample_png, load_or_create_db_key,
 };
 use tempfile::TempDir;
+
+/// Cycles through the Signal disappearing-message presets.
+const DISAPPEARING_TIMER_PRESETS: [Option<u64>; 4] = [None, Some(30), Some(300), Some(3600)];
 
 use crate::theme::{
     amoled_iced_theme, amoled_input_style, pill_button_style, surface_container, to_iced_color,
@@ -48,6 +53,19 @@ pub enum UiMessage {
     SendSticker { pack_id: String, sticker_id: String },
     OpenReactionPicker(String),
     ToggleReaction { message_id: String, emoji: String },
+    CycleDisappearingTimer,
+    ToggleReadReceipts,
+    ReplyToMessage(String),
+    CancelReply,
+    StartEditMessage(String),
+    CancelEdit,
+    DeleteMessage(String),
+    PickAttachmentFile,
+    AttachFileFromPath(PathBuf),
+    SendQuickVoiceNote,
+    PickStickerPackJson,
+    ImportStickerPackFromPath(PathBuf),
+    BackgroundSyncTick,
 }
 
 pub struct SignalIcedApp {
@@ -57,12 +75,16 @@ pub struct SignalIcedApp {
     pub show_link_panel: bool,
     pub selected_skin_tone: SkinTone,
     pub lightbox_picture: Option<PictureAttachment>,
+    pub editing_message_id: Option<String>,
 }
 
 impl SignalIcedApp {
     pub fn boot() -> (Self, Task<UiMessage>) {
         let paths = AppPaths::default();
-        match AppController::open_persistent(paths.data_dir()) {
+        let opened = load_or_create_db_key(paths.data_dir())
+            .and_then(|key| AppController::open_encrypted_persistent(paths.data_dir(), &key))
+            .or_else(|_| AppController::open_persistent(paths.data_dir()));
+        match opened {
             Ok(controller) => (
                 Self {
                     controller,
@@ -71,6 +93,7 @@ impl SignalIcedApp {
                     show_link_panel: false,
                     selected_skin_tone: SkinTone::Default,
                     lightbox_picture: None,
+                    editing_message_id: None,
                 },
                 Task::none(),
             ),
@@ -96,9 +119,14 @@ impl SignalIcedApp {
                 show_link_panel: false,
                 selected_skin_tone: SkinTone::Default,
                 lightbox_picture: None,
+                editing_message_id: None,
             },
             Task::none(),
         )
+    }
+
+    pub fn subscription(&self) -> Subscription<UiMessage> {
+        iced::time::every(Duration::from_secs(15)).map(|_| UiMessage::BackgroundSyncTick)
     }
 
     pub fn sync_now(&mut self) {
@@ -153,6 +181,153 @@ impl SignalIcedApp {
         }
     }
 
+    fn attach_file_path(&mut self, path: &Path) {
+        match self.controller.send_file_attachment(path) {
+            Ok(_) => self.controller.status_banner = None,
+            Err(err) => self.controller.status_banner = Some(err.to_string()),
+        }
+    }
+
+    fn send_quick_voice_note(&mut self) {
+        match self
+            .controller
+            .send_voice_note(3, b"OggS\x00signal-rs-quick-voice-note")
+        {
+            Ok(_) => self.controller.status_banner = None,
+            Err(err) => self.controller.status_banner = Some(err.to_string()),
+        }
+    }
+
+    fn import_sticker_pack_path(&mut self, path: &Path) {
+        let json = match std::fs::read_to_string(path) {
+            Ok(json) => json,
+            Err(err) => {
+                self.controller.status_banner = Some(err.to_string());
+                return;
+            }
+        };
+        match self.controller.import_sticker_pack_json(&json) {
+            Ok(pack) => {
+                self.controller.selected_sticker_pack_id = pack.id.clone();
+                self.controller.status_banner =
+                    Some(format!("Imported sticker pack: {}", pack.title));
+            }
+            Err(err) => self.controller.status_banner = Some(err.to_string()),
+        }
+    }
+
+    pub fn typing_subtitle(&self) -> Option<String> {
+        let chat_id = self.controller.active_chat_id.as_deref()?;
+        let typers = self.controller.typing_peers.get(chat_id)?;
+        if typers.is_empty() {
+            return None;
+        }
+        if typers.len() == 1 {
+            Some(format!("{} is typing...", typers[0]))
+        } else {
+            Some(format!("{} are typing...", typers.join(", ")))
+        }
+    }
+
+    pub fn cycle_disappearing_timer(&mut self) {
+        let Some(chat_id) = self.controller.active_chat_id.clone() else {
+            return;
+        };
+        let current = self
+            .controller
+            .active_chat()
+            .ok()
+            .flatten()
+            .and_then(|chat| chat.disappearing_timer_secs);
+        let current_idx = DISAPPEARING_TIMER_PRESETS
+            .iter()
+            .position(|preset| *preset == current)
+            .unwrap_or(0);
+        let next = DISAPPEARING_TIMER_PRESETS[(current_idx + 1) % DISAPPEARING_TIMER_PRESETS.len()];
+        if let Err(err) = self
+            .controller
+            .set_disappearing_timer(&chat_id, next.unwrap_or(0))
+        {
+            self.controller.status_banner = Some(err.to_string());
+        }
+    }
+
+    pub fn toggle_read_receipts(&mut self) {
+        let enabled = !self.controller.read_receipts_enabled;
+        if let Err(err) = self.controller.set_read_receipts_enabled(enabled) {
+            self.controller.status_banner = Some(err.to_string());
+        }
+    }
+
+    pub fn start_editing_message(&mut self, message_id: &str) {
+        let text = self
+            .controller
+            .active_messages()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|msg| msg.id == message_id && !msg.deleted)
+            .and_then(|msg| match msg.body {
+                MessageBody::Text(text) if msg.is_outgoing => Some(text),
+                _ => None,
+            });
+        if let Some(text) = text {
+            self.controller.composer_text = text;
+            self.controller.clear_reply_target();
+            self.controller.active_picker = ActivePicker::None;
+            self.editing_message_id = Some(message_id.to_string());
+        }
+    }
+
+    pub fn cancel_edit(&mut self) {
+        if self.editing_message_id.take().is_some() {
+            self.controller.composer_text.clear();
+        }
+    }
+
+    fn submit_composer(&mut self) {
+        if let Some(message_id) = self.editing_message_id.clone() {
+            let text = self.controller.composer_text.trim().to_string();
+            if text.is_empty() {
+                return;
+            }
+            match self.controller.edit_message(&message_id, &text) {
+                Ok(()) => {
+                    self.editing_message_id = None;
+                    self.controller.composer_text.clear();
+                    self.controller.status_banner = None;
+                }
+                Err(err) => self.controller.status_banner = Some(err.to_string()),
+            }
+            return;
+        }
+        if let Err(err) = self.controller.send_current_composer() {
+            self.controller.status_banner = Some(err.to_string());
+        }
+    }
+
+    pub fn run_background_sync_tick(&mut self) {
+        match self.controller.background_sync_tick() {
+            Ok((_report, events)) => {
+                for NotificationEvent {
+                    chat_title,
+                    sender_name,
+                    preview,
+                    ..
+                } in events
+                {
+                    let _ = notify_rust::Notification::new()
+                        .appname("signal-rs")
+                        .summary(&format!("{chat_title} • {sender_name}"))
+                        .body(&preview)
+                        .show();
+                }
+            }
+            Err(err) => {
+                self.controller.status_banner = Some(format!("Background sync failed: {err}"));
+            }
+        }
+    }
+
     pub fn title(&self) -> String {
         match self.controller.active_chat().ok().flatten() {
             Some(chat) => format!("{} — signal-rs (Iced AMOLED)", chat.title),
@@ -180,9 +355,7 @@ impl SignalIcedApp {
                 self.controller.set_composer_text(value);
             }
             UiMessage::SendMessage => {
-                if let Err(err) = self.controller.send_current_composer() {
-                    self.controller.status_banner = Some(err.to_string());
-                }
+                self.submit_composer();
             }
             UiMessage::AttachSamplePicture => {
                 if let Ok(bytes) = generate_sample_png(320, 180, (44, 107, 237))
@@ -274,6 +447,60 @@ impl SignalIcedApp {
                 if let Err(err) = self.controller.toggle_reaction(&message_id, &emoji) {
                     self.controller.status_banner = Some(err.to_string());
                 }
+            }
+            UiMessage::CycleDisappearingTimer => {
+                self.cycle_disappearing_timer();
+            }
+            UiMessage::ToggleReadReceipts => {
+                self.toggle_read_receipts();
+            }
+            UiMessage::ReplyToMessage(message_id) => {
+                if let Err(err) = self.controller.set_reply_target(&message_id) {
+                    self.controller.status_banner = Some(err.to_string());
+                } else {
+                    self.controller.active_picker = ActivePicker::None;
+                }
+            }
+            UiMessage::CancelReply => {
+                self.controller.clear_reply_target();
+            }
+            UiMessage::StartEditMessage(message_id) => {
+                self.start_editing_message(&message_id);
+            }
+            UiMessage::CancelEdit => {
+                self.cancel_edit();
+            }
+            UiMessage::DeleteMessage(message_id) => {
+                if let Err(err) = self.controller.delete_message(&message_id) {
+                    self.controller.status_banner = Some(err.to_string());
+                } else if self.editing_message_id.as_deref() == Some(message_id.as_str()) {
+                    self.cancel_edit();
+                }
+            }
+            UiMessage::PickAttachmentFile => {
+                if let Some(path) = rfd::FileDialog::new().pick_file() {
+                    self.attach_file_path(&path);
+                }
+            }
+            UiMessage::AttachFileFromPath(path) => {
+                self.attach_file_path(&path);
+            }
+            UiMessage::SendQuickVoiceNote => {
+                self.send_quick_voice_note();
+            }
+            UiMessage::PickStickerPackJson => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Sticker pack JSON", &["json"])
+                    .pick_file()
+                {
+                    self.import_sticker_pack_path(&path);
+                }
+            }
+            UiMessage::ImportStickerPackFromPath(path) => {
+                self.import_sticker_pack_path(&path);
+            }
+            UiMessage::BackgroundSyncTick => {
+                self.run_background_sync_tick();
             }
         }
         Task::none()
@@ -696,24 +923,86 @@ impl SignalIcedApp {
                 } else {
                     "Encrypted Direct Chat"
                 };
+                let typing = self.typing_subtitle();
+                let subtitle = typing.clone().unwrap_or_else(|| {
+                    format!("{kind_label} • {}", self.controller.service.backend_name())
+                });
+                let subtitle_color = if typing.is_some() {
+                    p.accent_signal_blue
+                } else {
+                    p.text_secondary
+                };
+
+                let timer_secs = chat.disappearing_timer_secs;
+                let timer_label = match timer_secs {
+                    Some(30) => "⏱ 30s".to_string(),
+                    Some(300) => "⏱ 5m".to_string(),
+                    Some(3600) => "⏱ 1h".to_string(),
+                    Some(secs) => format!("⏱ {secs}s"),
+                    None => "⏱ Off".to_string(),
+                };
+                let timer_btn = button(text(timer_label).size(11))
+                    .padding([3, 8])
+                    .style(pill_button_style(
+                        if timer_secs.is_some() {
+                            p.surface_3
+                        } else {
+                            p.surface_2
+                        },
+                        p.accent_signal_blue,
+                        if timer_secs.is_some() {
+                            p.accent_signal_blue
+                        } else {
+                            p.text_secondary
+                        },
+                        Some(p.border_subtle),
+                        10.0,
+                    ))
+                    .on_press(UiMessage::CycleDisappearingTimer);
+
+                let receipts_enabled = self.controller.read_receipts_enabled;
+                let receipts_btn = button(
+                    text(if receipts_enabled {
+                        "✓✓ On"
+                    } else {
+                        "✓✓ Off"
+                    })
+                    .size(11),
+                )
+                .padding([3, 8])
+                .style(pill_button_style(
+                    if receipts_enabled {
+                        p.surface_3
+                    } else {
+                        p.surface_2
+                    },
+                    p.accent_signal_blue,
+                    if receipts_enabled {
+                        p.accent_signal_blue
+                    } else {
+                        p.text_secondary
+                    },
+                    Some(p.border_subtle),
+                    10.0,
+                ))
+                .on_press(UiMessage::ToggleReadReceipts);
+
                 row![
                     column![
                         text(chat.title)
                             .size(16)
                             .color(to_iced_color(p.text_primary)),
-                        text(format!(
-                            "{kind_label} • {}",
-                            self.controller.service.backend_name()
-                        ))
-                        .size(11)
-                        .color(to_iced_color(p.text_secondary)),
+                        text(subtitle).size(11).color(to_iced_color(subtitle_color)),
                     ]
                     .spacing(2),
                     Space::new().width(Length::Fill),
+                    timer_btn,
+                    receipts_btn,
                     text("🔒 E2EE")
                         .size(12)
                         .color(to_iced_color(p.accent_signal_blue)),
                 ]
+                .spacing(8)
                 .align_y(Alignment::Center)
                 .into()
             }
@@ -796,85 +1085,174 @@ impl SignalIcedApp {
     fn view_message_bubble(&self, msg: CoreMessage) -> Element<'_, UiMessage> {
         let p = self.controller.palette;
         let msg_id = msg.id.clone();
+        let text_fg = if msg.is_outgoing {
+            p.text_on_accent
+        } else {
+            p.text_primary
+        };
+        let sub_fg = if msg.is_outgoing {
+            p.text_on_accent
+        } else {
+            p.text_secondary
+        };
 
-        let body_widget: Element<'_, UiMessage> = match &msg.body {
-            MessageBody::Text(body) => text(body.clone())
-                .size(14)
-                .color(to_iced_color(if msg.is_outgoing {
-                    p.text_on_accent
-                } else {
-                    p.text_primary
-                }))
-                .into(),
-            MessageBody::Picture(pic) => {
-                let mut col = Column::new().spacing(6);
-                if let Ok(bytes) = self.controller.media.read_bytes(&pic.hash, pic.format) {
-                    let handle = image::Handle::from_bytes(bytes);
+        let body_widget: Element<'_, UiMessage> = if msg.deleted {
+            let deleted_text = match &msg.body {
+                MessageBody::Text(body) => body.clone(),
+                _ => "This message was deleted".to_string(),
+            };
+            text(deleted_text)
+                .size(13)
+                .font(Font {
+                    style: iced::font::Style::Italic,
+                    ..Font::DEFAULT
+                })
+                .color(to_iced_color(p.text_muted))
+                .into()
+        } else {
+            match &msg.body {
+                MessageBody::Text(body) => text(body.clone())
+                    .size(14)
+                    .color(to_iced_color(text_fg))
+                    .into(),
+                MessageBody::Picture(pic) => {
+                    let mut col = Column::new().spacing(6);
+                    if let Ok(bytes) = self.controller.media.read_bytes(&pic.hash, pic.format) {
+                        let handle = image::Handle::from_bytes(bytes);
+                        col = col.push(
+                            button(
+                                image(handle)
+                                    .width(Length::Fixed(240.0))
+                                    .height(Length::Fixed(135.0)),
+                            )
+                            .padding(0)
+                            .style(pill_button_style(
+                                p.surface_1,
+                                p.surface_3,
+                                p.text_primary,
+                                Some(p.border_subtle),
+                                8.0,
+                            ))
+                            .on_press(UiMessage::OpenLightbox(pic.clone())),
+                        );
+                    }
+                    if let Some(caption) = &pic.caption {
+                        col =
+                            col.push(text(caption.clone()).size(13).color(to_iced_color(text_fg)));
+                    }
                     col = col.push(
-                        button(
-                            image(handle)
-                                .width(Length::Fixed(240.0))
-                                .height(Length::Fixed(135.0)),
-                        )
-                        .padding(0)
-                        .style(pill_button_style(
-                            p.surface_1,
-                            p.surface_3,
-                            p.text_primary,
-                            Some(p.border_subtle),
-                            8.0,
+                        text(format!(
+                            "{} • {}×{} {}",
+                            pic.filename,
+                            pic.width,
+                            pic.height,
+                            pic.format.display_name()
                         ))
-                        .on_press(UiMessage::OpenLightbox(pic.clone())),
+                        .size(11)
+                        .color(to_iced_color(sub_fg)),
                     );
+                    col.into()
                 }
-                if let Some(caption) = &pic.caption {
-                    col = col.push(text(caption.clone()).size(13).color(to_iced_color(
-                        if msg.is_outgoing {
-                            p.text_on_accent
-                        } else {
-                            p.text_primary
-                        },
-                    )));
+                MessageBody::Sticker(sticker) => {
+                    let accent = Rgb::from_hex(&sticker.accent_hex).unwrap_or(p.accent_signal_blue);
+                    container(
+                        column![
+                            text(sticker.emoji.clone()).size(42),
+                            text(sticker.label.clone())
+                                .size(12)
+                                .color(to_iced_color(p.text_primary)),
+                        ]
+                        .align_x(Alignment::Center)
+                        .spacing(4),
+                    )
+                    .padding([12, 18])
+                    .style(move |_| surface_container(p.surface_2, Some(accent), 14.0))
+                    .into()
                 }
-                col = col.push(
-                    text(format!(
-                        "{} • {}×{} {}",
-                        pic.filename,
-                        pic.width,
-                        pic.height,
-                        pic.format.display_name()
-                    ))
-                    .size(11)
-                    .color(to_iced_color(if msg.is_outgoing {
+                MessageBody::File(file) => {
+                    let card_bg = if msg.is_outgoing {
+                        p.accent_signal_blue_hover
+                    } else {
+                        p.surface_2
+                    };
+                    container(
+                        row![
+                            text("📎").size(16),
+                            column![
+                                text(format!(
+                                    "{} • {}",
+                                    file.filename,
+                                    format_file_size(file.size_bytes)
+                                ))
+                                .size(13)
+                                .color(to_iced_color(text_fg)),
+                                text(file.mime_type.clone())
+                                    .size(10)
+                                    .color(to_iced_color(sub_fg)),
+                            ]
+                            .spacing(2),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([8, 10])
+                    .style(move |_| {
+                        surface_container(
+                            card_bg,
+                            if msg.is_outgoing {
+                                None
+                            } else {
+                                Some(p.border_subtle)
+                            },
+                            10.0,
+                        )
+                    })
+                    .into()
+                }
+                MessageBody::VoiceNote(voice) => {
+                    let card_bg = if msg.is_outgoing {
+                        p.accent_signal_blue_hover
+                    } else {
+                        p.surface_2
+                    };
+                    let waveform_color = if msg.is_outgoing {
                         p.text_on_accent
                     } else {
-                        p.text_secondary
-                    })),
-                );
-                col.into()
+                        p.accent_signal_blue
+                    };
+                    let waveform = waveform_glyphs(&voice.waveform);
+                    container(
+                        column![
+                            row![
+                                text("🎤").size(16),
+                                text(format_duration(voice.duration_secs))
+                                    .size(13)
+                                    .color(to_iced_color(text_fg)),
+                            ]
+                            .spacing(6)
+                            .align_y(Alignment::Center),
+                            text(waveform)
+                                .size(13)
+                                .font(Font::MONOSPACE)
+                                .color(to_iced_color(waveform_color)),
+                        ]
+                        .spacing(4),
+                    )
+                    .padding([8, 10])
+                    .style(move |_| {
+                        surface_container(
+                            card_bg,
+                            if msg.is_outgoing {
+                                None
+                            } else {
+                                Some(p.border_subtle)
+                            },
+                            10.0,
+                        )
+                    })
+                    .into()
+                }
             }
-            MessageBody::Sticker(sticker) => {
-                let accent = Rgb::from_hex(&sticker.accent_hex).unwrap_or(p.accent_signal_blue);
-                container(
-                    column![
-                        text(sticker.emoji.clone()).size(42),
-                        text(sticker.label.clone())
-                            .size(12)
-                            .color(to_iced_color(p.text_primary)),
-                    ]
-                    .align_x(Alignment::Center)
-                    .spacing(4),
-                )
-                .padding([12, 18])
-                .style(move |_| surface_container(p.surface_2, Some(accent), 14.0))
-                .into()
-            }
-            MessageBody::File(file) => text(format!("Attachment: {}", file.filename))
-                .size(14)
-                .into(),
-            MessageBody::VoiceNote(voice) => text(format!("Voice note ({}s)", voice.duration_secs))
-                .size(14)
-                .into(),
         };
 
         let mut bubble_col = Column::new().spacing(4);
@@ -883,6 +1261,33 @@ impl SignalIcedApp {
                 text(msg.sender_name.clone())
                     .size(11)
                     .color(to_iced_color(p.accent_signal_blue)),
+            );
+        }
+        if let Some(reply) = &msg.reply_to
+            && !msg.deleted
+        {
+            let preview: String = reply.preview_text.chars().take(80).collect();
+            let quote = row![
+                container(
+                    Space::new()
+                        .width(Length::Fixed(3.0))
+                        .height(Length::Fixed(28.0))
+                )
+                .style(move |_| surface_container(p.accent_signal_blue, None, 2.0)),
+                column![
+                    text(reply.sender_name.clone())
+                        .size(11)
+                        .color(to_iced_color(p.accent_signal_blue)),
+                    text(preview).size(12).color(to_iced_color(p.text_primary)),
+                ]
+                .spacing(1),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            bubble_col = bubble_col.push(
+                container(quote)
+                    .padding([6, 8])
+                    .style(move |_| surface_container(p.surface_2, Some(p.border_subtle), 8.0)),
             );
         }
         bubble_col = bubble_col.push(body_widget);
@@ -894,23 +1299,25 @@ impl SignalIcedApp {
         } else {
             p.text_muted
         });
-        bubble_col = bubble_col.push(
-            row![
-                text(msg.status.glyph()).size(10).color(status_color),
-                text(timestamp).size(10).color(status_color),
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center),
-        );
+        let mut meta_row = row![
+            text(msg.status.glyph()).size(10).color(status_color),
+            text(timestamp).size(10).color(status_color),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+        if msg.edited_at_ms.is_some() && !msg.deleted {
+            meta_row = meta_row.push(text("(edited)").size(10).color(status_color));
+        }
+        bubble_col = bubble_col.push(meta_row);
 
-        let bubble_bg = if matches!(msg.body, MessageBody::Sticker(_)) {
+        let bubble_bg = if matches!(&msg.body, MessageBody::Sticker(_)) {
             p.canvas
         } else if msg.is_outgoing {
             p.bubble_outgoing
         } else {
             p.bubble_incoming
         };
-        let bubble_border = if msg.is_outgoing || matches!(msg.body, MessageBody::Sticker(_)) {
+        let bubble_border = if msg.is_outgoing || matches!(&msg.body, MessageBody::Sticker(_)) {
             None
         } else {
             Some(p.border_subtle)
@@ -921,70 +1328,111 @@ impl SignalIcedApp {
             .padding([10, 14])
             .style(move |_| surface_container(bubble_bg, bubble_border, 16.0));
 
-        // Aggregate reactions by emoji
-        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-        for r in &msg.reactions {
-            *counts.entry(r.emoji.clone()).or_insert(0) += 1;
-        }
-        let mut reaction_row = Row::new().spacing(6).align_y(Alignment::Center);
-        for (emoji, count) in counts {
-            let label = if count > 1 {
-                format!("{emoji} {count}")
-            } else {
-                emoji.clone()
-            };
-            reaction_row = reaction_row.push(
-                button(text(label).size(12))
-                    .padding([3, 7])
-                    .style(pill_button_style(
-                        p.surface_2,
-                        p.surface_3,
-                        p.text_primary,
-                        Some(p.border_subtle),
-                        12.0,
-                    ))
-                    .on_press(UiMessage::ToggleReaction {
-                        message_id: msg_id.clone(),
-                        emoji,
-                    }),
-            );
-        }
-        reaction_row = reaction_row.push(
-            button(text("+").size(11))
-                .padding([2, 7])
-                .style(pill_button_style(
-                    p.surface_1,
-                    p.surface_3,
-                    p.text_secondary,
-                    Some(p.border_subtle),
-                    10.0,
-                ))
-                .on_press(UiMessage::OpenReactionPicker(msg_id.clone())),
-        );
+        let mut stack = Column::new().spacing(4).push(bubble);
 
-        let mut stack = Column::new().spacing(4).push(bubble).push(reaction_row);
-
-        if matches!(&self.controller.active_picker, ActivePicker::Reaction { message_id } if message_id == &msg_id)
-        {
-            let mut quick_bar = Row::new().spacing(6);
-            for emoji in QUICK_REACTIONS {
-                quick_bar = quick_bar.push(
-                    button(text(*emoji).size(15))
-                        .padding([4, 8])
+        if !msg.deleted {
+            // Aggregate reactions by emoji
+            let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+            for r in &msg.reactions {
+                *counts.entry(r.emoji.clone()).or_insert(0) += 1;
+            }
+            let mut reaction_row = Row::new().spacing(6).align_y(Alignment::Center);
+            for (emoji, count) in counts {
+                let label = if count > 1 {
+                    format!("{emoji} {count}")
+                } else {
+                    emoji.clone()
+                };
+                reaction_row = reaction_row.push(
+                    button(text(label).size(12))
+                        .padding([3, 7])
                         .style(pill_button_style(
                             p.surface_2,
                             p.surface_3,
                             p.text_primary,
-                            Some(p.border_strong),
-                            10.0,
+                            Some(p.border_subtle),
+                            12.0,
                         ))
                         .on_press(UiMessage::ToggleReaction {
                             message_id: msg_id.clone(),
-                            emoji: (*emoji).to_string(),
+                            emoji,
                         }),
                 );
             }
-            stack = stack.push(quick_bar);
+            reaction_row = reaction_row.push(
+                button(text("+").size(11))
+                    .padding([2, 7])
+                    .style(pill_button_style(
+                        p.surface_1,
+                        p.surface_3,
+                        p.text_secondary,
+                        Some(p.border_subtle),
+                        10.0,
+                    ))
+                    .on_press(UiMessage::OpenReactionPicker(msg_id.clone())),
+            );
+            reaction_row = reaction_row.push(
+                button(text("↩").size(11))
+                    .padding([2, 7])
+                    .style(pill_button_style(
+                        p.surface_1,
+                        p.surface_3,
+                        p.text_secondary,
+                        Some(p.border_subtle),
+                        10.0,
+                    ))
+                    .on_press(UiMessage::ReplyToMessage(msg_id.clone())),
+            );
+            if msg.is_outgoing && matches!(&msg.body, MessageBody::Text(_)) {
+                reaction_row = reaction_row.push(
+                    button(text("✎").size(11))
+                        .padding([2, 7])
+                        .style(pill_button_style(
+                            p.surface_1,
+                            p.surface_3,
+                            p.text_secondary,
+                            Some(p.border_subtle),
+                            10.0,
+                        ))
+                        .on_press(UiMessage::StartEditMessage(msg_id.clone())),
+                );
+                reaction_row = reaction_row.push(
+                    button(text("🗑").size(11))
+                        .padding([2, 7])
+                        .style(pill_button_style(
+                            p.surface_1,
+                            p.surface_3,
+                            p.danger,
+                            Some(p.border_subtle),
+                            10.0,
+                        ))
+                        .on_press(UiMessage::DeleteMessage(msg_id.clone())),
+                );
+            }
+            stack = stack.push(reaction_row);
+
+            if matches!(&self.controller.active_picker, ActivePicker::Reaction { message_id } if message_id == &msg_id)
+            {
+                let mut quick_bar = Row::new().spacing(6);
+                for emoji in QUICK_REACTIONS {
+                    quick_bar = quick_bar.push(
+                        button(text(*emoji).size(15))
+                            .padding([4, 8])
+                            .style(pill_button_style(
+                                p.surface_2,
+                                p.surface_3,
+                                p.text_primary,
+                                Some(p.border_strong),
+                                10.0,
+                            ))
+                            .on_press(UiMessage::ToggleReaction {
+                                message_id: msg_id.clone(),
+                                emoji: (*emoji).to_string(),
+                            }),
+                    );
+                }
+                stack = stack.push(quick_bar);
+            }
         }
 
         if msg.is_outgoing {
@@ -1318,7 +1766,7 @@ impl SignalIcedApp {
 
     fn view_sticker_picker(&self) -> Element<'_, UiMessage> {
         let p = self.controller.palette;
-        let mut pack_tabs = Row::new().spacing(6);
+        let mut pack_tabs = Row::new().spacing(6).align_y(Alignment::Center);
         for pack in self.controller.stickers.packs() {
             let active = pack.id == self.controller.selected_sticker_pack_id;
             pack_tabs = pack_tabs.push(
@@ -1338,6 +1786,19 @@ impl SignalIcedApp {
                     .on_press(UiMessage::SelectStickerPack(pack.id.clone())),
             );
         }
+        pack_tabs = pack_tabs.push(Space::new().width(Length::Fill));
+        pack_tabs = pack_tabs.push(
+            button(text("+ Import JSON").size(11))
+                .padding([5, 10])
+                .style(pill_button_style(
+                    p.surface_3,
+                    p.accent_signal_blue,
+                    p.text_primary,
+                    Some(p.border_subtle),
+                    8.0,
+                ))
+                .on_press(UiMessage::PickStickerPackJson),
+        );
 
         let mut sticker_row = Row::new().spacing(10);
         if let Some(pack) = self
@@ -1385,6 +1846,18 @@ impl SignalIcedApp {
         let p = self.controller.palette;
         let emoji_active = self.controller.active_picker == ActivePicker::Emoji;
         let sticker_active = self.controller.active_picker == ActivePicker::Sticker;
+        let editing = self.editing_message_id.is_some();
+
+        let attach_btn = button(text("📎").size(16))
+            .padding([8, 10])
+            .style(pill_button_style(
+                p.surface_3,
+                p.accent_signal_blue,
+                p.text_primary,
+                None,
+                10.0,
+            ))
+            .on_press(UiMessage::PickAttachmentFile);
 
         let pic_btn = button(text("📷").size(16))
             .padding([8, 10])
@@ -1396,6 +1869,17 @@ impl SignalIcedApp {
                 10.0,
             ))
             .on_press(UiMessage::PickPictureFile);
+
+        let voice_btn = button(text("🎤").size(16))
+            .padding([8, 10])
+            .style(pill_button_style(
+                p.surface_3,
+                p.accent_signal_blue,
+                p.text_primary,
+                None,
+                10.0,
+            ))
+            .on_press(UiMessage::SendQuickVoiceNote);
 
         let emoji_btn = button(text("😀").size(16))
             .padding([8, 10])
@@ -1427,14 +1911,21 @@ impl SignalIcedApp {
             ))
             .on_press(UiMessage::ToggleStickerPicker);
 
-        let input = text_input("Signal message...", &self.controller.composer_text)
-            .on_input(UiMessage::ComposerChanged)
-            .on_submit(UiMessage::SendMessage)
-            .padding(10)
-            .size(14)
-            .style(amoled_input_style(p));
+        let input = text_input(
+            if editing {
+                "Edit message..."
+            } else {
+                "Signal message..."
+            },
+            &self.controller.composer_text,
+        )
+        .on_input(UiMessage::ComposerChanged)
+        .on_submit(UiMessage::SendMessage)
+        .padding(10)
+        .size(14)
+        .style(amoled_input_style(p));
 
-        let send_btn = button(text("Send").size(14))
+        let send_btn = button(text(if editing { "Save" } else { "Send" }).size(14))
             .padding([9, 16])
             .style(pill_button_style(
                 p.accent_signal_blue,
@@ -1445,16 +1936,125 @@ impl SignalIcedApp {
             ))
             .on_press(UiMessage::SendMessage);
 
-        container(
-            row![pic_btn, emoji_btn, sticker_btn, input, send_btn]
-                .spacing(8)
-                .align_y(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .padding([10, 14])
-        .style(move |_| surface_container(p.surface_2, Some(p.border_subtle), 0.0))
-        .into()
+        let mut composer = Column::new().spacing(8);
+
+        if let Some(reply) = &self.controller.reply_target {
+            let preview: String = reply.preview_text.chars().take(100).collect();
+            let strip = row![
+                container(
+                    Space::new()
+                        .width(Length::Fixed(3.0))
+                        .height(Length::Fixed(30.0))
+                )
+                .style(move |_| surface_container(p.accent_signal_blue, None, 2.0)),
+                column![
+                    text(format!("Replying to {}", reply.sender_name))
+                        .size(11)
+                        .color(to_iced_color(p.accent_signal_blue)),
+                    text(preview)
+                        .size(12)
+                        .color(to_iced_color(p.text_secondary)),
+                ]
+                .spacing(1)
+                .width(Length::Fill),
+                button(text("✕").size(11))
+                    .padding([3, 7])
+                    .style(pill_button_style(
+                        p.surface_3,
+                        p.danger,
+                        p.text_primary,
+                        None,
+                        8.0,
+                    ))
+                    .on_press(UiMessage::CancelReply),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            composer = composer.push(
+                container(strip)
+                    .width(Length::Fill)
+                    .padding([6, 10])
+                    .style(move |_| surface_container(p.surface_1, Some(p.border_subtle), 8.0)),
+            );
+        }
+
+        if editing {
+            let banner = row![
+                text("✎ Editing message")
+                    .size(12)
+                    .color(to_iced_color(p.accent_signal_blue)),
+                Space::new().width(Length::Fill),
+                button(text("Cancel").size(11))
+                    .padding([3, 8])
+                    .style(pill_button_style(
+                        p.surface_3,
+                        p.surface_2,
+                        p.text_primary,
+                        Some(p.border_subtle),
+                        8.0,
+                    ))
+                    .on_press(UiMessage::CancelEdit),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            composer = composer.push(
+                container(banner)
+                    .width(Length::Fill)
+                    .padding([6, 10])
+                    .style(move |_| {
+                        surface_container(p.surface_2, Some(p.accent_signal_blue), 8.0)
+                    }),
+            );
+        }
+
+        composer = composer.push(
+            row![
+                attach_btn,
+                pic_btn,
+                voice_btn,
+                emoji_btn,
+                sticker_btn,
+                input,
+                send_btn
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+
+        container(composer)
+            .width(Length::Fill)
+            .padding([10, 14])
+            .style(move |_| surface_container(p.surface_2, Some(p.border_subtle), 0.0))
+            .into()
     }
+}
+
+fn format_file_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if (bytes as f64) < MB {
+        format!("{:.1} KB", bytes as f64 / KB)
+    } else {
+        format!("{:.1} MB", bytes as f64 / MB)
+    }
+}
+
+fn format_duration(secs: u32) -> String {
+    format!("{}:{:02}", secs / 60, secs % 60)
+}
+
+fn waveform_glyphs(waveform: &[u8]) -> String {
+    const GLYPHS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    if waveform.is_empty() {
+        return "▂▄▆█▆▄▂▃▅▇▅▃▂▄▆▄▂".to_string();
+    }
+    waveform
+        .iter()
+        .take(24)
+        .map(|sample| GLYPHS[(usize::from(*sample)) % GLYPHS.len()])
+        .collect()
 }
 
 #[cfg(test)]
@@ -1661,5 +2261,189 @@ mod tests {
 
         assert_eq!(total, app.controller.emojis.all().len());
         assert!(total >= 1900, "expected full emoji catalog, got {total}");
+    }
+
+    #[test]
+    fn reply_quote_flow_sets_and_clears_target_and_attaches_quote() {
+        let (mut app, _) = SignalIcedApp::boot_demo();
+        let target = app.controller.active_messages().unwrap()[0].clone();
+
+        let _ = app.update(UiMessage::ReplyToMessage(target.id.clone()));
+        let reply = app.controller.reply_target.clone().unwrap();
+        assert_eq!(reply.message_id, target.id);
+        assert_eq!(reply.sender_name, target.sender_name);
+        assert_eq!(reply.preview_text, target.body.preview_text());
+
+        let _ = app.update(UiMessage::ComposerChanged("Quoted reply".into()));
+        let _ = app.update(UiMessage::SendMessage);
+        let msgs = app.controller.active_messages().unwrap();
+        let sent = msgs.last().unwrap();
+        assert_eq!(sent.reply_to.as_ref().unwrap().message_id, target.id);
+        assert!(app.controller.reply_target.is_none());
+
+        let _ = app.update(UiMessage::ReplyToMessage(target.id.clone()));
+        assert!(app.controller.reply_target.is_some());
+        let _ = app.update(UiMessage::CancelReply);
+        assert!(app.controller.reply_target.is_none());
+    }
+
+    #[test]
+    fn edit_and_delete_outgoing_message_through_ui_messages() {
+        let (mut app, _) = SignalIcedApp::boot_demo();
+        let _ = app.update(UiMessage::ComposerChanged("Original text".into()));
+        let _ = app.update(UiMessage::SendMessage);
+        let sent = app
+            .controller
+            .active_messages()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        assert!(sent.is_outgoing);
+        assert!(matches!(&sent.body, MessageBody::Text(t) if t == "Original text"));
+
+        let _ = app.update(UiMessage::StartEditMessage(sent.id.clone()));
+        assert_eq!(app.editing_message_id.as_deref(), Some(sent.id.as_str()));
+        assert_eq!(app.controller.composer_text, "Original text");
+
+        let _ = app.update(UiMessage::ComposerChanged("Edited text".into()));
+        let _ = app.update(UiMessage::SendMessage);
+        assert!(app.editing_message_id.is_none());
+        assert!(app.controller.composer_text.is_empty());
+        let edited = app.controller.store.get_message(&sent.id).unwrap().unwrap();
+        assert!(edited.edited_at_ms.is_some());
+        assert!(matches!(&edited.body, MessageBody::Text(t) if t == "Edited text"));
+
+        let _ = app.update(UiMessage::StartEditMessage(sent.id.clone()));
+        assert!(app.editing_message_id.is_some());
+        let _ = app.update(UiMessage::CancelEdit);
+        assert!(app.editing_message_id.is_none());
+        assert!(app.controller.composer_text.is_empty());
+
+        let _ = app.update(UiMessage::DeleteMessage(sent.id.clone()));
+        let deleted = app.controller.store.get_message(&sent.id).unwrap().unwrap();
+        assert!(deleted.deleted);
+        let _ = app.update(UiMessage::StartEditMessage(sent.id.clone()));
+        assert!(app.editing_message_id.is_none());
+    }
+
+    #[test]
+    fn disappearing_timer_header_pill_cycles_through_presets() {
+        let (mut app, _) = SignalIcedApp::boot_demo();
+        let chat_id = app.controller.active_chat_id.clone().unwrap();
+        assert_eq!(
+            app.controller
+                .active_chat()
+                .unwrap()
+                .unwrap()
+                .disappearing_timer_secs,
+            None
+        );
+        for expected in [Some(30u64), Some(300), Some(3600), None] {
+            let _ = app.update(UiMessage::CycleDisappearingTimer);
+            assert_eq!(
+                app.controller
+                    .active_chat()
+                    .unwrap()
+                    .unwrap()
+                    .disappearing_timer_secs,
+                expected
+            );
+        }
+
+        let _ = app.update(UiMessage::CycleDisappearingTimer);
+        let _ = app.update(UiMessage::ComposerChanged("burn after reading".into()));
+        let _ = app.update(UiMessage::SendMessage);
+        let sent = app
+            .controller
+            .active_messages()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        assert!(sent.expires_at_ms.is_some());
+        let _ = app.controller.set_disappearing_timer(&chat_id, 0);
+    }
+
+    #[test]
+    fn read_receipts_header_toggle_flips_controller_flag() {
+        let (mut app, _) = SignalIcedApp::boot_demo();
+        assert!(app.controller.read_receipts_enabled);
+
+        let _ = app.update(UiMessage::ToggleReadReceipts);
+        assert!(!app.controller.read_receipts_enabled);
+        let _ = app.update(UiMessage::ToggleReadReceipts);
+        assert!(app.controller.read_receipts_enabled);
+    }
+
+    #[test]
+    fn quick_voice_note_button_sends_voice_note() {
+        let (mut app, _) = SignalIcedApp::boot_demo();
+        let _ = app.update(UiMessage::SendQuickVoiceNote);
+        let msgs = app.controller.active_messages().unwrap();
+        let sent = msgs.last().unwrap();
+        assert!(sent.is_outgoing);
+        match &sent.body {
+            MessageBody::VoiceNote(voice) => {
+                assert_eq!(voice.duration_secs, 3);
+                assert!(voice.size_bytes > 0);
+            }
+            other => panic!("expected voice note, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn background_sync_tick_updates_sync_status_without_panicking() {
+        let (mut app, _) = SignalIcedApp::boot_demo();
+        let _ = app.update(UiMessage::BackgroundSyncTick);
+        assert!(matches!(
+            app.controller.sync_status,
+            SyncStatus::Synced { .. }
+        ));
+    }
+
+    #[test]
+    fn typing_indicator_subtitle_reflects_active_typers() {
+        let (mut app, _) = SignalIcedApp::boot_demo();
+        let chat_id = app.controller.active_chat_id.clone().unwrap();
+        app.controller
+            .typing_peers
+            .insert(chat_id.clone(), vec!["Alice Chen".into()]);
+        assert_eq!(
+            app.typing_subtitle().as_deref(),
+            Some("Alice Chen is typing...")
+        );
+        app.controller
+            .typing_peers
+            .insert(chat_id, vec!["Alice Chen".into(), "Bob".into()]);
+        assert_eq!(
+            app.typing_subtitle().as_deref(),
+            Some("Alice Chen, Bob are typing...")
+        );
+    }
+
+    #[test]
+    fn attach_file_and_import_sticker_pack_from_disk() {
+        let (mut app, _) = SignalIcedApp::boot_demo();
+        let dir = tempfile::tempdir().unwrap();
+
+        let file_path = dir.path().join("notes.txt");
+        std::fs::write(&file_path, b"hello attachment").unwrap();
+        let _ = app.update(UiMessage::AttachFileFromPath(file_path));
+        let msgs = app.controller.active_messages().unwrap();
+        match &msgs.last().unwrap().body {
+            MessageBody::File(file) => {
+                assert_eq!(file.filename, "notes.txt");
+                assert_eq!(file.size_bytes, 16);
+            }
+            other => panic!("expected file attachment, got {other:?}"),
+        }
+
+        let json_path = dir.path().join("pack.json");
+        let json = r##"{"id":"custom-owls","title":"Custom Owls","author":"tester","is_builtin":false,"stickers":[{"id":"owl-hoot","pack_id":"custom-owls","emoji":"🦉","label":"Hoot","accent_hex":"#2C6BED","image_hash":null}]}"##;
+        std::fs::write(&json_path, json).unwrap();
+        let _ = app.update(UiMessage::ImportStickerPackFromPath(json_path));
+        assert_eq!(app.controller.selected_sticker_pack_id, "custom-owls");
+        assert!(app.controller.stickers.get_pack("custom-owls").is_some());
     }
 }
