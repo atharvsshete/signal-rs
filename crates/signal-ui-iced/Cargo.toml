@@ -1,0 +1,13 @@
+[package]
+name = "signal-ui-iced"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Native AMOLED Signal Desktop client built with iced 0.14"
+
+[dependencies]
+signal-core.workspace = true
+iced.workspace = true
+tempfile.workspace = true
