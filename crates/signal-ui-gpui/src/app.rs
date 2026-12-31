@@ -22,6 +22,8 @@ use crate::icons::mono_icon;
 use crate::theme::{GpuiAmoledTheme, to_gpui_color};
 
 const DISAPPEARING_TIMER_PRESETS: [Option<u64>; 4] = [None, Some(30), Some(300), Some(3600)];
+const UI_FONT: &str = "Inter";
+const EMOJI_HOST_FONT: &str = "Carlito";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChatFilter {
@@ -3284,7 +3286,7 @@ impl SignalGpuiApp {
                         .justify_center()
                         .px_2()
                         .py_1()
-                        .font_family("Noto Color Emoji")
+                        .font_family(EMOJI_HOST_FONT)
                         .text_size(px(68.0))
                         .line_height(px(76.0))
                         .child(sticker.emoji.clone()),
@@ -3976,7 +3978,7 @@ impl SignalGpuiApp {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .font_family("Noto Color Emoji")
+                        .font_family(EMOJI_HOST_FONT)
                         .text_size(px(20.0))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -4263,7 +4265,7 @@ impl SignalGpuiApp {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .font_family("Noto Color Emoji")
+                                    .font_family(EMOJI_HOST_FONT)
                                     .text_size(px(24.0))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -4346,7 +4348,7 @@ impl SignalGpuiApp {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .font_family("Noto Color Emoji")
+                                    .font_family(EMOJI_HOST_FONT)
                                     .text_size(px(16.0))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -4381,7 +4383,7 @@ impl SignalGpuiApp {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .font_family("Noto Color Emoji")
+                                .font_family(EMOJI_HOST_FONT)
                                 .text_size(px(24.0))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -4411,7 +4413,7 @@ impl SignalGpuiApp {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .font_family("Noto Color Emoji")
+                                .font_family(EMOJI_HOST_FONT)
                                 .text_size(px(24.0))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -4519,7 +4521,7 @@ impl SignalGpuiApp {
                                     }))
                                     .child(
                                         div()
-                                            .font_family("Noto Color Emoji")
+                                            .font_family(EMOJI_HOST_FONT)
                                             .text_size(px(38.0))
                                             .child(sticker.emoji.clone()),
                                     )
@@ -4572,7 +4574,7 @@ impl SignalGpuiApp {
                                         }))
                                         .child(
                                             div()
-                                                .font_family("Noto Color Emoji")
+                                                .font_family(EMOJI_HOST_FONT)
                                                 .text_size(px(38.0))
                                                 .child(sticker.emoji.clone()),
                                         )
@@ -4651,7 +4653,7 @@ impl SignalGpuiApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .font_family("Noto Color Emoji")
+                            .font_family(EMOJI_HOST_FONT)
                             .text_size(px(18.0))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -5558,6 +5560,7 @@ impl Render for SignalGpuiApp {
         let mut root = div()
             .size_full()
             .flex()
+            .font_family(UI_FONT)
             .bg(theme.canvas)
             .text_color(theme.text_primary)
             .on_key_down(cx.listener(Self::handle_key_down))
