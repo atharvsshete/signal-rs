@@ -74,6 +74,36 @@ impl AssetSource for SignalIcons {
             "icons/check_read.svg" => Some(
                 br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 16"><path fill="currentColor" fill-rule="evenodd" d="M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2Zm2.9 4.2-3.5 3.7a.7.7 0 0 1-1 0L4.8 8.3a.7.7 0 1 1 1-1l1.1 1.1 3-3.2a.7.7 0 1 1 1 1ZM16 2a6 6 0 1 0 0 12 6 6 0 0 0 0-12Zm2.9 4.2-3.5 3.7a.7.7 0 0 1-1 0l-1.6-1.6a.7.7 0 1 1 1-1l1.1 1.1 3-3.2a.7.7 0 1 1 1 1Z"/></svg>"##,
             ),
+            "icons/clock.svg" => Some(
+                br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>"##,
+            ),
+            "icons/star.svg" => Some(
+                br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 3 14.9 8.9 21.4 9.8 16.7 14.4 17.8 20.8 12 17.8 6.2 20.8 7.3 14.4 2.6 9.8 9.1 8.9 12 3"/></svg>"##,
+            ),
+            "icons/cat_people.svg" => Some(
+                br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="3.5"/><path d="M5 20a7 7 0 0 1 14 0"/></svg>"##,
+            ),
+            "icons/cat_animals.svg" => Some(
+                br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="7" cy="7" r="2.5"/><circle cx="17" cy="7" r="2.5"/><path d="M5 13a7 7 0 0 1 14 0c0 4-3 7-7 7s-7-3-7-7Z"/><circle cx="9.5" cy="13" r="0.8" fill="currentColor" stroke="none"/><circle cx="14.5" cy="13" r="0.8" fill="currentColor" stroke="none"/></svg>"##,
+            ),
+            "icons/cat_food.svg" => Some(
+                br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16a8 8 0 0 1-16 0Z"/><path d="M8 8V6"/><path d="M12 8V5"/><path d="M16 8V6"/></svg>"##,
+            ),
+            "icons/cat_activities.svg" => Some(
+                br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polygon points="12 7.5 16 10.5 14.5 15 9.5 15 8 10.5"/></svg>"##,
+            ),
+            "icons/cat_travel.svg" => Some(
+                br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 15l1.5-5.5A2 2 0 0 1 8.4 8h7.2a2 2 0 0 1 1.9 1.5L19 15"/><rect x="3" y="15" width="18" height="4" rx="1"/><circle cx="7.5" cy="17" r="0.8" fill="currentColor" stroke="none"/><circle cx="16.5" cy="17" r="0.8" fill="currentColor" stroke="none"/></svg>"##,
+            ),
+            "icons/cat_objects.svg" => Some(
+                br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18h6"/><path d="M10 21h4"/><path d="M12 3a6 6 0 0 0-3.5 10.9c.7.5 1.1 1.3 1.2 2.1h4.6c.1-.8.5-1.6 1.2-2.1A6 6 0 0 0 12 3Z"/></svg>"##,
+            ),
+            "icons/cat_symbols.svg" => Some(
+                br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="3"/><line x1="9" y1="9" x2="9" y2="15"/><line x1="6" y1="12" x2="12" y2="12"/><line x1="14" y1="12" x2="18" y2="12"/></svg>"##,
+            ),
+            "icons/cat_flags.svg" => Some(
+                br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4v17"/><path d="M5 5h12l-2 4.5 2 4.5H5"/></svg>"##,
+            ),
             _ => None,
         };
         Ok(bytes.map(Cow::Borrowed))

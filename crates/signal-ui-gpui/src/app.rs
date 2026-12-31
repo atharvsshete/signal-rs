@@ -29,6 +29,13 @@ enum ChatFilter {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickerTab {
+    Emoji,
+    Stickers,
+    Gifs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FormField {
     DirectName,
     DirectPhone,
@@ -38,6 +45,7 @@ enum FormField {
     PollOptions,
     RenameGroup,
     AddGroupMember,
+    PickerSearch,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -88,6 +96,9 @@ pub struct SignalGpuiApp {
     rename_group: String,
     add_group_member: String,
     pub selected_skin_tone: SkinTone,
+    pub picker_tab: PickerTab,
+    pub picker_search: String,
+    pub skin_tone_menu_open: bool,
     pub lightbox_picture: Option<PictureAttachment>,
     pub editing_message_id: Option<String>,
 }
@@ -131,6 +142,9 @@ impl SignalGpuiApp {
             rename_group: String::new(),
             add_group_member: String::new(),
             selected_skin_tone: SkinTone::Default,
+            picker_tab: PickerTab::Emoji,
+            picker_search: String::new(),
+            skin_tone_menu_open: false,
             lightbox_picture: None,
             editing_message_id: None,
         }
@@ -176,6 +190,9 @@ impl SignalGpuiApp {
                     rename_group: String::new(),
                     add_group_member: String::new(),
                     selected_skin_tone: SkinTone::Default,
+                    picker_tab: PickerTab::Emoji,
+                    picker_search: String::new(),
+                    skin_tone_menu_open: false,
                     lightbox_picture: None,
                     editing_message_id: None,
                 };
@@ -874,6 +891,7 @@ impl SignalGpuiApp {
             Some(FormField::PollOptions) => &mut self.poll_options,
             Some(FormField::RenameGroup) => &mut self.rename_group,
             Some(FormField::AddGroupMember) => &mut self.add_group_member,
+            Some(FormField::PickerSearch) => &mut self.picker_search,
             None => return,
         };
         target.push_str(text);
@@ -889,9 +907,92 @@ impl SignalGpuiApp {
             Some(FormField::PollOptions) => &mut self.poll_options,
             Some(FormField::RenameGroup) => &mut self.rename_group,
             Some(FormField::AddGroupMember) => &mut self.add_group_member,
+            Some(FormField::PickerSearch) => &mut self.picker_search,
             None => return false,
         };
         target.pop().is_some()
+    }
+
+    pub fn open_picker_tab(&mut self, tab: PickerTab) {
+        self.attach_menu_open = false;
+        self.picker_tab = tab;
+        self.picker_search.clear();
+        self.skin_tone_menu_open = false;
+        self.controller.active_picker = match tab {
+            PickerTab::Emoji | PickerTab::Gifs => ActivePicker::Emoji,
+            PickerTab::Stickers => ActivePicker::Sticker,
+        };
+    }
+
+    pub fn toggle_unified_picker(&mut self) {
+        self.attach_menu_open = false;
+        if matches!(
+            self.controller.active_picker,
+            ActivePicker::Emoji | ActivePicker::Sticker
+        ) {
+            self.controller.active_picker = ActivePicker::None;
+            if self.form_focus == Some(FormField::PickerSearch) {
+                self.form_focus = None;
+            }
+        } else {
+            self.open_picker_tab(self.picker_tab);
+        }
+    }
+
+    pub fn filtered_gif_presets(&self) -> Vec<(&'static str, &'static str, &'static str)> {
+        const PRESETS: &[(&str, &str, &str)] = &[
+            ("Celebrate", "🎉", "party confetti yay celebration"),
+            ("Mind Blown", "🤯", "wow shocked boom mindblown"),
+            ("LOL", "😂", "laugh funny hilarious crying"),
+            ("Thumbs Up", "👍", "ok yes agree nice good"),
+            ("Fire", "🔥", "lit hot awesome flame"),
+            ("Applause", "👏", "clap bravo congrats"),
+            ("Facepalm", "🤦", "bruh sigh oops fail"),
+            ("Love", "❤️", "heart cute thanks love"),
+            ("Thinking", "🤔", "hmm curious wonder"),
+            ("Rocket", "🚀", "ship launch fast moon"),
+        ];
+        let query = self.picker_search.trim().to_ascii_lowercase();
+        if query.is_empty() {
+            PRESETS.to_vec()
+        } else {
+            PRESETS
+                .iter()
+                .copied()
+                .filter(|(label, _, tags)| {
+                    label.to_ascii_lowercase().contains(&query) || tags.contains(&query)
+                })
+                .collect()
+        }
+    }
+
+    pub fn send_gif_preset(&mut self, label: &str, emoji_art: &str) {
+        let prev = std::mem::take(&mut self.controller.composer_text);
+        self.controller.composer_text = format!("{emoji_art} [GIF: {label}]");
+        if let Err(err) = self.controller.send_current_composer() {
+            self.controller.status_banner = Some(err.to_string());
+        } else {
+            self.needs_scroll_bottom = true;
+            self.controller.active_picker = ActivePicker::None;
+            if self.form_focus == Some(FormField::PickerSearch) {
+                self.form_focus = None;
+            }
+        }
+        self.controller.composer_text = prev;
+    }
+
+    fn emoji_category_icon(cat: EmojiCategory) -> &'static str {
+        match cat {
+            EmojiCategory::Smileys => "icons/smile.svg",
+            EmojiCategory::People => "icons/cat_people.svg",
+            EmojiCategory::Animals => "icons/cat_animals.svg",
+            EmojiCategory::Food => "icons/cat_food.svg",
+            EmojiCategory::Activities => "icons/cat_activities.svg",
+            EmojiCategory::Travel => "icons/cat_travel.svg",
+            EmojiCategory::Objects => "icons/cat_objects.svg",
+            EmojiCategory::Symbols => "icons/cat_symbols.svg",
+            EmojiCategory::Flags => "icons/cat_flags.svg",
+        }
     }
 
     fn handle_command_shortcut(&mut self, key: &str, shift: bool) -> bool {
@@ -3763,234 +3864,691 @@ impl SignalGpuiApp {
         theme: GpuiAmoledTheme,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
-        match &self.controller.active_picker {
-            ActivePicker::Emoji => {
-                let mut tabs = div().flex().gap_1();
+        let is_open = matches!(
+            self.controller.active_picker,
+            ActivePicker::Emoji | ActivePicker::Sticker
+        );
+        if !is_open {
+            return None;
+        }
+
+        let active_tab = if self.controller.active_picker == ActivePicker::Sticker {
+            PickerTab::Stickers
+        } else {
+            self.picker_tab
+        };
+
+        let tab_btn = |id: &'static str, label: &'static str, tab: PickerTab| {
+            let selected = active_tab == tab;
+            div()
+                .id(id)
+                .flex_1()
+                .h(px(32.0))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(if selected {
+                    gpui::rgb(0x23232B)
+                } else {
+                    gpui::rgb(0x111115)
+                })
+                .border_1()
+                .border_color(if selected {
+                    gpui::rgb(0xB8BAC6)
+                } else {
+                    gpui::rgb(0x111115)
+                })
+                .hover(|s| {
+                    s.bg(if selected {
+                        gpui::rgb(0x272730)
+                    } else {
+                        gpui::rgb(0x1A1A22)
+                    })
+                })
+                .text_size(px(13.0))
+                .font_weight(if selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if selected {
+                    theme.text_primary
+                } else {
+                    gpui::rgb(0xB4B6C0)
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_picker_tab(tab);
+                    cx.notify();
+                }))
+                .child(label)
+        };
+
+        let top_tabs = div()
+            .w_full()
+            .px_3()
+            .pt_3()
+            .pb_2()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(tab_btn("picker-tab-emoji", "Emoji", PickerTab::Emoji))
+            .child(tab_btn(
+                "picker-tab-stickers",
+                "Stickers",
+                PickerTab::Stickers,
+            ))
+            .child(tab_btn("picker-tab-gifs", "GIFs", PickerTab::Gifs));
+
+        let search_placeholder = match active_tab {
+            PickerTab::Emoji => "Search emoji",
+            PickerTab::Stickers => "Search stickers",
+            PickerTab::Gifs => "Search GIFs",
+        };
+        let search_focused = self.form_focus == Some(FormField::PickerSearch);
+        let search_bar = div()
+            .id("picker-search-input")
+            .mx_3()
+            .mb_2()
+            .h(px(36.0))
+            .px_3()
+            .rounded_full()
+            .bg(gpui::rgb(0x191920))
+            .border_1()
+            .border_color(if search_focused {
+                gpui::rgb(0xD8DAE2)
+            } else {
+                gpui::rgb(0x2A2A34)
+            })
+            .flex()
+            .items_center()
+            .gap_2()
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.search_focused = false;
+                this.form_focus = Some(FormField::PickerSearch);
+                cx.notify();
+            }))
+            .child(mono_icon(
+                "icons/search.svg",
+                px(15.0),
+                theme.text_secondary,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(13.0))
+                    .text_color(if self.picker_search.is_empty() {
+                        theme.text_muted
+                    } else {
+                        theme.text_primary
+                    })
+                    .child(if self.picker_search.is_empty() {
+                        if search_focused {
+                            format!("|{search_placeholder}")
+                        } else {
+                            search_placeholder.to_string()
+                        }
+                    } else if search_focused {
+                        format!("{}|", self.picker_search)
+                    } else {
+                        self.picker_search.clone()
+                    }),
+            );
+
+        let mut popover = div()
+            .id("unified-media-popover")
+            .absolute()
+            .left(px(14.0))
+            .bottom(px(58.0))
+            .w(px(344.0))
+            .h(px(420.0))
+            .rounded(px(14.0))
+            .bg(gpui::rgb(0x111115))
+            .border_1()
+            .border_color(gpui::rgb(0x262630))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(top_tabs)
+            .child(search_bar);
+
+        match active_tab {
+            PickerTab::Emoji => {
+                let mut scroll = div()
+                    .id("emoji-picker-scroll")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .px_3()
+                    .pb_2()
+                    .flex()
+                    .flex_col()
+                    .gap_2();
+
+                let query = self.picker_search.trim();
+                if query.is_empty() {
+                    let recent_list = self.controller.emojis.recent();
+                    if !recent_list.is_empty() {
+                        let mut recent_grid = div().flex().flex_wrap().gap(px(2.0));
+                        for (idx, glyph) in recent_list.iter().take(16).enumerate() {
+                            let g = glyph.clone();
+                            let display = glyph.clone();
+                            recent_grid = recent_grid.child(
+                                div()
+                                    .id(("recent-emoji", idx))
+                                    .w(px(38.0))
+                                    .h(px(38.0))
+                                    .rounded(px(8.0))
+                                    .hover(|s| s.bg(gpui::rgb(0x24242E)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .font_family("Noto Color Emoji")
+                                    .text_size(px(24.0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.insert_emoji(&g);
+                                        cx.notify();
+                                    }))
+                                    .child(display),
+                            );
+                        }
+                        scroll = scroll
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(gpui::rgb(0x9A9CA6))
+                                    .child("Recently Used"),
+                            )
+                            .child(recent_grid);
+                    }
+
+                    let cat_header = div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .pt_1()
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(gpui::rgb(0x9A9CA6))
+                                .child(self.controller.emoji_category.label()),
+                        )
+                        .child(
+                            div()
+                                .id("toggle-skin-tone-menu")
+                                .size(px(22.0))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(if self.skin_tone_menu_open {
+                                    theme.accent_signal_blue
+                                } else {
+                                    gpui::rgb(0x6C6E7A)
+                                })
+                                .hover(|s| s.bg(gpui::rgb(0x24242E)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.skin_tone_menu_open = !this.skin_tone_menu_open;
+                                    cx.notify();
+                                }))
+                                .child(mono_icon("icons/more.svg", px(12.0), theme.text_secondary)),
+                        );
+                    scroll = scroll.child(cat_header);
+
+                    if self.skin_tone_menu_open {
+                        let mut tones = div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .p_1()
+                            .rounded(px(8.0))
+                            .bg(gpui::rgb(0x1B1B22));
+                        for (idx, tone) in SkinTone::ALL.iter().enumerate() {
+                            let active = self.selected_skin_tone == *tone;
+                            let tone_val = *tone;
+                            tones = tones.child(
+                                div()
+                                    .id(("tone", idx))
+                                    .size(px(30.0))
+                                    .rounded(px(6.0))
+                                    .bg(if active {
+                                        theme.accent_signal_blue
+                                    } else {
+                                        gpui::rgb(0x1B1B22)
+                                    })
+                                    .hover(|s| s.bg(gpui::rgb(0x282834)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .font_family("Noto Color Emoji")
+                                    .text_size(px(16.0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.selected_skin_tone = tone_val;
+                                        this.skin_tone_menu_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child(tone.swatch()),
+                            );
+                        }
+                        scroll = scroll.child(tones);
+                    }
+
+                    let entries = self
+                        .controller
+                        .emojis
+                        .by_category(self.controller.emoji_category);
+                    let mut grid = div().flex().flex_wrap().gap(px(2.0));
+                    for (idx, entry) in entries.into_iter().take(120).enumerate() {
+                        let glyph = entry.glyph.to_string();
+                        let display = self
+                            .controller
+                            .emojis
+                            .apply_skin_tone(entry.glyph, self.selected_skin_tone);
+                        grid = grid.child(
+                            div()
+                                .id(("emoji", idx))
+                                .w(px(38.0))
+                                .h(px(38.0))
+                                .rounded(px(8.0))
+                                .hover(|s| s.bg(gpui::rgb(0x24242E)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .font_family("Noto Color Emoji")
+                                .text_size(px(24.0))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.insert_emoji(&glyph);
+                                    cx.notify();
+                                }))
+                                .child(display),
+                        );
+                    }
+                    scroll = scroll.child(grid);
+                } else {
+                    let results = self.controller.emojis.search(query);
+                    let mut grid = div().flex().flex_wrap().gap(px(2.0));
+                    for (idx, entry) in results.into_iter().take(96).enumerate() {
+                        let glyph = entry.glyph.to_string();
+                        let display = self
+                            .controller
+                            .emojis
+                            .apply_skin_tone(entry.glyph, self.selected_skin_tone);
+                        grid = grid.child(
+                            div()
+                                .id(("emoji-search", idx))
+                                .w(px(38.0))
+                                .h(px(38.0))
+                                .rounded(px(8.0))
+                                .hover(|s| s.bg(gpui::rgb(0x24242E)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .font_family("Noto Color Emoji")
+                                .text_size(px(24.0))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.insert_emoji(&glyph);
+                                    cx.notify();
+                                }))
+                                .child(display),
+                        );
+                    }
+                    scroll = scroll
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(gpui::rgb(0x9A9CA6))
+                                .child("Search Results"),
+                        )
+                        .child(grid);
+                }
+
+                let mut bottom_cats = div()
+                    .w_full()
+                    .h(px(42.0))
+                    .px_2()
+                    .border_t_1()
+                    .border_color(gpui::rgb(0x22222B))
+                    .flex()
+                    .items_center()
+                    .justify_between();
                 for (idx, cat) in EmojiCategory::ALL.iter().enumerate() {
                     let active = self.controller.emoji_category == *cat;
                     let cat_val = *cat;
-                    tabs = tabs.child(
+                    bottom_cats = bottom_cats.child(
                         div()
                             .id(("ecat", idx))
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
+                            .size(px(30.0))
+                            .rounded(px(8.0))
                             .bg(if active {
-                                theme.accent_signal_blue
+                                gpui::rgb(0x24242E)
                             } else {
-                                theme.surface_3
+                                gpui::rgb(0x111115)
                             })
-                            .text_xs()
-                            .text_color(theme.text_primary)
+                            .hover(|s| s.bg(gpui::rgb(0x1E1E26)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.controller.emoji_category = cat_val;
+                                this.picker_search.clear();
                                 cx.notify();
                             }))
-                            .child(format!("{} {}", cat.icon(), cat.label())),
+                            .child(mono_icon(
+                                Self::emoji_category_icon(cat_val),
+                                px(17.0),
+                                if active {
+                                    theme.text_primary
+                                } else {
+                                    gpui::rgb(0x8E909C)
+                                },
+                            )),
                     );
                 }
 
-                let mut tones = div().flex().gap_1();
-                for (idx, tone) in SkinTone::ALL.iter().enumerate() {
-                    let active = self.selected_skin_tone == *tone;
-                    let tone_val = *tone;
-                    tones = tones.child(
+                popover = popover.child(scroll).child(bottom_cats);
+            }
+            PickerTab::Stickers => {
+                let mut scroll = div()
+                    .id("sticker-picker-scroll")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .px_3()
+                    .pb_2()
+                    .flex()
+                    .flex_col()
+                    .gap_2();
+
+                let query = self.picker_search.trim().to_ascii_lowercase();
+                if query.is_empty() {
+                    if let Some(pack) = self
+                        .controller
+                        .stickers
+                        .get_pack(&self.controller.selected_sticker_pack_id)
+                    {
+                        let mut grid = div().flex().flex_wrap().gap_1();
+                        for (idx, sticker) in pack.stickers.iter().enumerate() {
+                            let pid = pack.id.clone();
+                            let sid = sticker.id.clone();
+                            grid = grid.child(
+                                div()
+                                    .id(("stk", idx))
+                                    .w(px(76.0))
+                                    .h(px(78.0))
+                                    .rounded(px(10.0))
+                                    .hover(|s| s.bg(gpui::rgb(0x22222C)))
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap_1()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.send_sticker(&pid, &sid);
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .font_family("Noto Color Emoji")
+                                            .text_size(px(38.0))
+                                            .child(sticker.emoji.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(theme.text_muted)
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .child(sticker.label.clone()),
+                                    ),
+                            );
+                        }
+                        scroll = scroll
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(gpui::rgb(0x9A9CA6))
+                                    .child(pack.title.clone()),
+                            )
+                            .child(grid);
+                    }
+                } else {
+                    let mut grid = div().flex().flex_wrap().gap_1();
+                    let mut idx = 0usize;
+                    for pack in self.controller.stickers.packs() {
+                        for sticker in &pack.stickers {
+                            if sticker.label.to_ascii_lowercase().contains(&query)
+                                || pack.title.to_ascii_lowercase().contains(&query)
+                            {
+                                let pid = pack.id.clone();
+                                let sid = sticker.id.clone();
+                                grid = grid.child(
+                                    div()
+                                        .id(("stk-search", idx))
+                                        .w(px(76.0))
+                                        .h(px(78.0))
+                                        .rounded(px(10.0))
+                                        .hover(|s| s.bg(gpui::rgb(0x22222C)))
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap_1()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.send_sticker(&pid, &sid);
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .font_family("Noto Color Emoji")
+                                                .text_size(px(38.0))
+                                                .child(sticker.emoji.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(theme.text_muted)
+                                                .child(sticker.label.clone()),
+                                        ),
+                                );
+                                idx += 1;
+                            }
+                        }
+                    }
+                    scroll = scroll
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(gpui::rgb(0x9A9CA6))
+                                .child("Matching Stickers"),
+                        )
+                        .child(grid);
+                }
+
+                let mut bottom_packs = div()
+                    .w_full()
+                    .h(px(42.0))
+                    .px_2()
+                    .border_t_1()
+                    .border_color(gpui::rgb(0x22222B))
+                    .flex()
+                    .items_center()
+                    .justify_between();
+                let mut pack_icons = div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
                         div()
-                            .id(("tone", idx))
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
+                            .size(px(30.0))
+                            .rounded(px(8.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(mono_icon("icons/star.svg", px(16.0), gpui::rgb(0x8E909C))),
+                    )
+                    .child(
+                        div()
+                            .size(px(30.0))
+                            .rounded(px(8.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(mono_icon("icons/clock.svg", px(16.0), gpui::rgb(0x8E909C))),
+                    );
+                for (idx, pack) in self.controller.stickers.packs().iter().enumerate() {
+                    let active = pack.id == self.controller.selected_sticker_pack_id;
+                    let pid = pack.id.clone();
+                    let icon_glyph = pack
+                        .stickers
+                        .first()
+                        .map(|s| s.emoji.clone())
+                        .unwrap_or_else(|| "✨".into());
+                    pack_icons = pack_icons.child(
+                        div()
+                            .id(("spack", idx))
+                            .size(px(30.0))
+                            .rounded(px(8.0))
                             .bg(if active {
-                                theme.accent_signal_blue
+                                gpui::rgb(0x24242E)
                             } else {
-                                theme.surface_3
+                                gpui::rgb(0x111115)
                             })
-                            .text_sm()
+                            .hover(|s| s.bg(gpui::rgb(0x1E1E26)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .font_family("Noto Color Emoji")
+                            .text_size(px(18.0))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.selected_skin_tone = tone_val;
+                                this.controller.selected_sticker_pack_id = pid.clone();
+                                this.picker_search.clear();
                                 cx.notify();
                             }))
-                            .child(tone.swatch()),
+                            .child(icon_glyph),
                     );
                 }
+                bottom_packs = bottom_packs.child(pack_icons).child(
+                    div()
+                        .id("import-sticker-json")
+                        .size(px(28.0))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(gpui::rgb(0x6C6E7A))
+                        .hover(|s| s.bg(gpui::rgb(0x24242E)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter("Sticker JSON", &["json"])
+                                .pick_file()
+                            {
+                                this.import_sticker_pack_path(&path);
+                            }
+                            cx.notify();
+                        }))
+                        .child(mono_icon("icons/plus.svg", px(14.0), theme.text_secondary)),
+                );
 
-                let mut recent = div().flex().gap_1();
-                for (idx, glyph) in self.controller.emojis.recent().iter().take(24).enumerate() {
-                    let glyph = glyph.clone();
-                    let display_glyph = glyph.clone();
-                    recent = recent.child(
-                        div()
-                            .id(("recent-emoji", idx))
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .text_lg()
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.insert_emoji(&glyph);
-                                cx.notify();
-                            }))
-                            .child(display_glyph),
-                    );
-                }
-
-                let entries = self
-                    .controller
-                    .emojis
-                    .by_category(self.controller.emoji_category);
+                popover = popover.child(scroll).child(bottom_packs);
+            }
+            PickerTab::Gifs => {
+                let presets = self.filtered_gif_presets();
                 let mut grid = div().flex().flex_wrap().gap_2();
-                for (idx, entry) in entries.into_iter().take(80).enumerate() {
-                    let glyph = entry.glyph.to_string();
+                for (idx, (label, emoji_art, _)) in presets.into_iter().enumerate() {
                     grid = grid.child(
                         div()
-                            .id(("emoji", idx))
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .bg(theme.surface_1)
+                            .id(("gif-preset", idx))
+                            .w(px(152.0))
+                            .h(px(84.0))
+                            .rounded(px(10.0))
+                            .bg(gpui::rgb(0x1B1B24))
+                            .hover(|s| s.bg(gpui::rgb(0x252534)))
                             .border_1()
-                            .border_color(theme.border_subtle)
-                            .text_lg()
+                            .border_color(gpui::rgb(0x2A2A38))
+                            .p_2()
+                            .flex()
+                            .flex_col()
+                            .justify_between()
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.insert_emoji(&glyph);
+                                this.send_gif_preset(label, emoji_art);
                                 cx.notify();
                             }))
                             .child(
-                                self.controller
-                                    .emojis
-                                    .apply_skin_tone(entry.glyph, self.selected_skin_tone),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .font_family("Noto Color Emoji")
+                                            .text_size(px(28.0))
+                                            .child(emoji_art),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(gpui::rgb(0x2C6BED))
+                                            .text_size(px(9.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(theme.text_on_accent)
+                                            .child("GIF"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_primary)
+                                    .child(label),
                             ),
                     );
                 }
 
-                Some(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .px_4()
-                        .py_2()
-                        .bg(theme.surface_2)
-                        .border_t_1()
-                        .border_color(theme.border_subtle)
-                        .child(tabs)
-                        .child(tones)
-                        .when(!self.controller.emojis.recent().is_empty(), |picker| {
-                            picker.child(recent)
-                        })
-                        .child(grid),
-                )
-            }
-            ActivePicker::Sticker => {
-                let mut tabs = div().flex().gap_2();
-                for (idx, pack) in self.controller.stickers.packs().iter().enumerate() {
-                    let active = pack.id == self.controller.selected_sticker_pack_id;
-                    let pid = pack.id.clone();
-                    tabs = tabs.child(
+                let scroll = div()
+                    .id("gif-picker-scroll")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .px_3()
+                    .pb_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
                         div()
-                            .id(("spack", idx))
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .bg(if active {
-                                theme.accent_signal_blue
-                            } else {
-                                theme.surface_3
-                            })
-                            .text_xs()
-                            .text_color(theme.text_primary)
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.controller.selected_sticker_pack_id = pid.clone();
-                                cx.notify();
-                            }))
-                            .child(pack.title.clone()),
-                    );
-                }
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(gpui::rgb(0x9A9CA6))
+                            .child("Trending Reactions"),
+                    )
+                    .child(grid);
 
-                let mut grid = div().flex().gap_2();
-                if let Some(pack) = self
-                    .controller
-                    .stickers
-                    .get_pack(&self.controller.selected_sticker_pack_id)
-                {
-                    for (idx, sticker) in pack.stickers.iter().enumerate() {
-                        let pid = pack.id.clone();
-                        let sid = sticker.id.clone();
-                        let accent = Rgb::from_hex(&sticker.accent_hex)
-                            .map(to_gpui_color)
-                            .unwrap_or(theme.accent_signal_blue);
-                        grid = grid.child(
-                            div()
-                                .id(("stk", idx))
-                                .flex()
-                                .flex_col()
-                                .items_center()
-                                .gap_1()
-                                .px_3()
-                                .py_2()
-                                .rounded_lg()
-                                .bg(theme.surface_1)
-                                .border_1()
-                                .border_color(accent)
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.send_sticker(&pid, &sid);
-                                    cx.notify();
-                                }))
-                                .child(div().text_xl().child(sticker.emoji.clone()))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.text_primary)
-                                        .child(sticker.label.clone()),
-                                ),
-                        );
-                    }
-                }
-
-                Some(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .px_4()
-                        .py_2()
-                        .bg(theme.surface_2)
-                        .border_t_1()
-                        .border_color(theme.border_subtle)
-                        .child(tabs)
-                        .child(
-                            div()
-                                .id("import-sticker-json")
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .bg(theme.surface_3)
-                                .text_xs()
-                                .text_color(theme.text_secondary)
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(path) = rfd::FileDialog::new()
-                                        .add_filter("Sticker JSON", &["json"])
-                                        .pick_file()
-                                    {
-                                        this.import_sticker_pack_path(&path);
-                                    }
-                                    cx.notify();
-                                }))
-                                .child("+ Import JSON"),
-                        )
-                        .child(grid),
-                )
+                popover = popover.child(scroll);
             }
-            ActivePicker::None | ActivePicker::Reaction { .. } => None,
         }
+
+        Some(popover)
     }
 }
 
@@ -4253,6 +4811,7 @@ impl Render for SignalGpuiApp {
         }
 
         let mut main_pane = div()
+            .relative()
             .flex_1()
             .h_full()
             .flex()
@@ -4377,10 +4936,6 @@ impl Render for SignalGpuiApp {
                 );
             }
             main_pane = main_pane.child(bar);
-        }
-
-        if let Some(picker) = self.render_picker(theme, cx) {
-            main_pane = main_pane.child(picker);
         }
 
         if let Some(reply) = &self.controller.reply_target {
@@ -4562,8 +5117,7 @@ impl Render for SignalGpuiApp {
                             .text_color(theme.text_primary)
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.attach_menu_open = false;
-                                this.controller.set_active_picker(ActivePicker::Sticker);
+                                this.open_picker_tab(PickerTab::Stickers);
                                 cx.notify();
                             }))
                             .child("🏷  Stickers"),
@@ -4599,14 +5153,16 @@ impl Render for SignalGpuiApp {
                     .justify_center()
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.attach_menu_open = false;
-                        this.controller.set_active_picker(ActivePicker::Emoji);
+                        this.toggle_unified_picker();
                         cx.notify();
                     }))
                     .child(mono_icon(
                         "icons/smile.svg",
                         px(20.0),
-                        if self.controller.active_picker == ActivePicker::Emoji {
+                        if matches!(
+                            self.controller.active_picker,
+                            ActivePicker::Emoji | ActivePicker::Sticker
+                        ) {
                             theme.accent_signal_blue
                         } else {
                             theme.text_secondary
@@ -4731,6 +5287,9 @@ impl Render for SignalGpuiApp {
             );
 
         main_pane = main_pane.child(composer);
+        if let Some(picker) = self.render_picker(theme, cx) {
+            main_pane = main_pane.child(picker);
+        }
 
         let mut root = div()
             .size_full()
@@ -5351,5 +5910,32 @@ mod tests {
                 .iter()
                 .any(|chat| chat.id == active_chat_id)
         );
+    }
+
+    #[test]
+    fn unified_picker_switches_between_emoji_stickers_and_gifs_with_search() {
+        let mut app = SignalGpuiApp::new_demo(None);
+        assert_eq!(app.controller.active_picker, ActivePicker::None);
+
+        app.toggle_unified_picker();
+        assert_eq!(app.controller.active_picker, ActivePicker::Emoji);
+        assert_eq!(app.picker_tab, PickerTab::Emoji);
+
+        app.open_picker_tab(PickerTab::Stickers);
+        assert_eq!(app.controller.active_picker, ActivePicker::Sticker);
+        assert_eq!(app.picker_tab, PickerTab::Stickers);
+
+        app.open_picker_tab(PickerTab::Gifs);
+        assert_eq!(app.picker_tab, PickerTab::Gifs);
+        app.picker_search = "rocket".to_string();
+        let filtered = app.filtered_gif_presets();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].0, "Rocket");
+
+        let before = app.controller.active_messages().unwrap().len();
+        app.send_gif_preset(filtered[0].0, filtered[0].1);
+        let after = app.controller.active_messages().unwrap().len();
+        assert_eq!(after, before + 1);
+        assert_eq!(app.controller.active_picker, ActivePicker::None);
     }
 }
