@@ -17,7 +17,7 @@ use crate::models::{
 use crate::service::{IncomingEvent, LocalSignalService, SignalService};
 use crate::stickers::{StickerPack, StickerRegistry};
 use crate::storage::LocalStore;
-use crate::sync::{LinkState, SyncReport, SyncStatus, start_link_state};
+use crate::sync::{LinkState, SyncDelta, SyncReport, SyncStatus, start_link_state};
 use crate::theme::{AmoledPalette, ChatColorPreset, Rgb};
 
 const META_LINK_STATE: &str = "link_state";
@@ -1467,6 +1467,13 @@ impl AppController {
     fn run_sync(&mut self) -> CoreResult<SyncReport> {
         let cursor = self.load_sync_cursor()?;
         let delta = self.service.pull_sync_delta(cursor)?;
+        self.apply_external_delta(delta)
+    }
+
+    /// Applies an externally produced [`SyncDelta`] (for example from a live
+    /// `presage` Signal transport) directly into local SQLCipher storage.
+    pub fn apply_external_delta(&mut self, delta: SyncDelta) -> CoreResult<SyncReport> {
+        let cursor = self.load_sync_cursor()?;
         let new_cursor = delta.next_cursor.max(cursor);
         let mut report = SyncReport {
             contacts_synced: 0,
@@ -1507,6 +1514,11 @@ impl AppController {
             .set_sync_meta(META_SYNC_CURSOR, &new_cursor.to_string())?;
         self.store
             .set_sync_meta(META_LAST_SYNC_MS, &synced_at_ms.to_string())?;
+        self.sync_status = SyncStatus::Synced {
+            last_sync_ms: synced_at_ms,
+            cursor: new_cursor,
+        };
+        self.persist_sync_status()?;
         Ok(report)
     }
 

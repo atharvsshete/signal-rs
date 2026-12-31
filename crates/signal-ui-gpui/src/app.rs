@@ -14,6 +14,7 @@ use signal_core::{
     NotificationEvent, PictureAttachment, QUICK_REACTIONS, Rgb, SafetyNumber, SyncStatus,
     generate_sample_png, load_or_create_db_key,
 };
+use signal_presage::{PresageBridge, PresageEvent, parse_chat_target};
 use tempfile::TempDir;
 
 use crate::gifs::{GifPreset, encode_animated_gif, ensure_cached_gif, filter_presets};
@@ -66,8 +67,10 @@ pub struct SharedMediaItems {
 
 pub struct SignalGpuiApp {
     pub controller: AppController,
+    presage_bridge: Option<PresageBridge>,
     _media_dir: Option<TempDir>,
     _background_sync_task: Option<Task<()>>,
+    _presage_poll_task: Option<Task<()>>,
     focus_handle: Option<FocusHandle>,
     search_focused: bool,
     chat_filter: ChatFilter,
@@ -113,8 +116,10 @@ impl SignalGpuiApp {
         let focus_handle = cx.map(|c| c.focus_handle());
         Self {
             controller,
+            presage_bridge: None,
             _media_dir: Some(media_dir),
             _background_sync_task: None,
+            _presage_poll_task: None,
             focus_handle,
             search_focused: false,
             chat_filter: ChatFilter::All,
@@ -155,15 +160,23 @@ impl SignalGpuiApp {
 
     pub fn new_persistent(cx: Option<&mut Context<Self>>) -> Self {
         let paths = AppPaths::default();
-        let opened = load_or_create_db_key(paths.data_dir())
-            .and_then(|key| AppController::open_encrypted_persistent(paths.data_dir(), &key))
+        let db_key = load_or_create_db_key(paths.data_dir()).ok();
+        let opened = db_key
+            .as_deref()
+            .map(|key| AppController::open_encrypted_persistent(paths.data_dir(), key))
+            .unwrap_or_else(|| AppController::open_persistent(paths.data_dir()))
             .or_else(|_| AppController::open_persistent(paths.data_dir()));
         match opened {
             Ok(controller) => {
+                let presage_bridge =
+                    PresageBridge::spawn(paths.data_dir().join("presage.db"), db_key);
+                presage_bridge.connect_if_registered();
                 let mut app = Self {
                     controller,
+                    presage_bridge: Some(presage_bridge),
                     _media_dir: None,
                     _background_sync_task: None,
+                    _presage_poll_task: None,
                     focus_handle: cx.as_ref().map(|c| c.focus_handle()),
                     search_focused: false,
                     chat_filter: ChatFilter::All,
@@ -202,6 +215,7 @@ impl SignalGpuiApp {
                 };
                 if let Some(cx) = cx {
                     app._background_sync_task = Some(app.spawn_background_sync(cx));
+                    app._presage_poll_task = Some(app.spawn_presage_poller(cx));
                 }
                 app
             }
@@ -220,6 +234,13 @@ impl SignalGpuiApp {
     }
 
     pub fn sync_now(&mut self) {
+        if let Some(bridge) = &self.presage_bridge
+            && bridge.status().is_linked
+        {
+            bridge.refresh_contacts_and_groups();
+            self.controller.status_banner = Some("Syncing with Signal servers...".into());
+            return;
+        }
         match self.controller.sync_now() {
             Ok(report) => {
                 self.controller.status_banner = Some(format!(
@@ -237,6 +258,13 @@ impl SignalGpuiApp {
     }
 
     pub fn start_device_linking(&mut self) {
+        if let Some(bridge) = &self.presage_bridge {
+            self.device_link_panel_open = true;
+            self.controller.status_banner =
+                Some("Connecting to Signal servers to generate QR code...".into());
+            bridge.start_linking("signal-rs");
+            return;
+        }
         if let Err(err) = self.controller.start_device_linking("signal-rs (GPUI)") {
             self.controller.status_banner = Some(err.to_string());
         }
@@ -273,6 +301,83 @@ impl SignalGpuiApp {
                 }
             }
         })
+    }
+
+    fn spawn_presage_poller(&self, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(400))
+                    .await;
+                let result = this.update(cx, |app, cx| {
+                    if app.poll_presage_events() {
+                        cx.notify();
+                    }
+                });
+                if result.is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
+    pub fn poll_presage_events(&mut self) -> bool {
+        let Some(bridge) = &self.presage_bridge else {
+            return false;
+        };
+        let events = bridge.drain_events();
+        if events.is_empty() {
+            return false;
+        }
+        for event in events {
+            match event {
+                PresageEvent::ProvisioningUrl { url, qr_matrix } => {
+                    self.controller.link_state = LinkState::PendingQr {
+                        provisioning_uri: url,
+                        qr_matrix,
+                        qr_ascii: String::new(),
+                        device_name: "signal-rs".into(),
+                    };
+                    self.device_link_panel_open = true;
+                    self.controller.status_banner =
+                        Some("Scan the QR code in Signal on your phone to link".into());
+                }
+                PresageEvent::Linked { aci, phone } => {
+                    let _ = self.controller.complete_local_device_link(2);
+                    self.device_link_panel_open = false;
+                    let label = phone.unwrap_or(aci);
+                    self.controller.status_banner = Some(format!("Linked with Signal ({label})"));
+                }
+                PresageEvent::Delta(delta) => {
+                    let had_messages = !delta.events.is_empty();
+                    match self.controller.apply_external_delta(delta) {
+                        Ok(report) => {
+                            if had_messages {
+                                self.needs_scroll_bottom = true;
+                            }
+                            if report.chats_synced > 0 || report.messages_synced > 0 {
+                                self.controller.status_banner = Some(format!(
+                                    "Signal synced: {} contacts, {} chats, {} messages",
+                                    report.contacts_synced,
+                                    report.chats_synced,
+                                    report.messages_synced
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            self.controller.status_banner = Some(err.to_string());
+                        }
+                    }
+                }
+                PresageEvent::Status(msg) => {
+                    self.controller.status_banner = Some(msg);
+                }
+                PresageEvent::Error(err) => {
+                    self.controller.status_banner = Some(err);
+                }
+            }
+        }
+        true
     }
 
     pub fn insert_emoji(&mut self, glyph: &str) {
@@ -376,10 +481,22 @@ impl SignalGpuiApp {
             }
             return;
         }
+        let live_target = self
+            .controller
+            .active_chat_id
+            .clone()
+            .filter(|id| parse_chat_target(id).is_some());
+        let outgoing_text = self.controller.composer_text.trim().to_string();
         if let Err(err) = self.controller.send_current_composer() {
             self.controller.status_banner = Some(err.to_string());
         } else {
             self.needs_scroll_bottom = true;
+            if let (Some(bridge), Some(chat_id)) = (&self.presage_bridge, live_target)
+                && !outgoing_text.is_empty()
+                && bridge.status().is_linked
+            {
+                bridge.send_text(chat_id, outgoing_text);
+            }
         }
     }
 
@@ -417,6 +534,11 @@ impl SignalGpuiApp {
     }
 
     pub fn run_background_sync_tick(&mut self) {
+        if let Some(bridge) = &self.presage_bridge
+            && bridge.status().is_linked
+        {
+            bridge.refresh_contacts_and_groups();
+        }
         match self.controller.background_sync_tick() {
             Ok((_report, events)) => {
                 for NotificationEvent {
@@ -455,7 +577,6 @@ impl SignalGpuiApp {
         let mut details = div().flex().flex_col().gap_2().flex_1();
         match &self.controller.link_state {
             LinkState::PendingQr {
-                provisioning_uri,
                 qr_matrix,
                 device_name,
                 ..
@@ -464,12 +585,13 @@ impl SignalGpuiApp {
                     .flex()
                     .flex_col()
                     .gap_0()
-                    .p_2()
+                    .p_3()
+                    .rounded_xl()
                     .bg(gpui::rgb(0xffffff));
                 for row in qr_matrix {
                     let mut qr_row = div().flex().gap_0();
                     for &is_dark in row {
-                        qr_row = qr_row.child(div().w(px(4.0)).h(px(4.0)).bg(if is_dark {
+                        qr_row = qr_row.child(div().w(px(5.0)).h(px(5.0)).bg(if is_dark {
                             gpui::rgb(0x000000)
                         } else {
                             gpui::rgb(0xffffff)
@@ -481,21 +603,15 @@ impl SignalGpuiApp {
                     .child(
                         div()
                             .text_base()
+                            .font_weight(FontWeight::BOLD)
                             .text_color(theme.text_primary)
-                            .child(format!("Link {device_name}")),
+                            .child(format!("Link {device_name} to Signal")),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(theme.text_secondary)
-                            .child("Scan this QR code from Signal's linked devices settings."),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .text_xs()
-                            .text_color(theme.accent_signal_blue)
-                            .child(provisioning_uri.clone()),
+                            .child("1. Open Signal on your phone  2. Settings → Linked Devices  3. Tap Link New Device and scan this QR code"),
                     )
                     .child(
                         div()
@@ -503,19 +619,19 @@ impl SignalGpuiApp {
                             .gap_2()
                             .child(
                                 div()
-                                    .id("complete-local-link")
+                                    .id("close-link-panel")
                                     .px_3()
                                     .py_2()
                                     .rounded_md()
-                                    .bg(theme.accent_signal_blue)
+                                    .bg(theme.surface_3)
                                     .text_sm()
-                                    .text_color(theme.text_on_accent)
+                                    .text_color(theme.text_primary)
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.complete_local_device_link(2);
+                                        this.device_link_panel_open = false;
                                         cx.notify();
                                     }))
-                                    .child("Complete Local Link"),
+                                    .child("Close"),
                             )
                             .child(self.render_unlink_button(theme, cx)),
                     );

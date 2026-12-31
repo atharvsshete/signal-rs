@@ -9,6 +9,7 @@ description = "Native AMOLED Signal Desktop client built with gpui 0.3"
 
 [dependencies]
 signal-core.workspace = true
+signal-presage.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 tempfile.workspace = true
