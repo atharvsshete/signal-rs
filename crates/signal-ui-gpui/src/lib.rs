@@ -10,11 +10,18 @@ use crate::app::SignalGpuiApp;
 use crate::icons::SignalIcons;
 
 pub fn run() {
-    let open_link_on_start = std::env::args().any(|a| a == "--link" || a == "--login");
+    let args: Vec<String> = std::env::args().collect();
+    let open_link_on_start = args.iter().any(|a| a == "--link" || a == "--login");
+    let import_desktop_idx = args.iter().position(|a| a == "--import-desktop");
+    let import_desktop_key = import_desktop_idx
+        .and_then(|idx| args.get(idx + 1).filter(|v| !v.starts_with("--")).cloned());
+    let run_desktop_import = import_desktop_idx.is_some();
+
     application()
         .with_assets(SignalIcons)
         .run(move |cx: &mut App| {
             let bounds = Bounds::centered(None, size(px(1100.0), px(740.0)), cx);
+            let import_key = import_desktop_key.clone();
             let task = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -28,6 +35,9 @@ pub fn run() {
                 move |_, cx| {
                     cx.new(|cx| {
                         let mut app = SignalGpuiApp::new_persistent(Some(cx));
+                        if run_desktop_import {
+                            app.import_from_signal_desktop(import_key.clone());
+                        }
                         if open_link_on_start {
                             app.start_device_linking();
                         }

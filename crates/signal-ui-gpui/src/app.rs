@@ -12,7 +12,8 @@ use signal_core::{
     ActivePicker, AppController, AppPaths, Chat, ChatColorPreset, ChatKind, CoreResult,
     DeliveryStatus, EmojiCategory, LinkState, Message as CoreMessage, MessageBody,
     NotificationEvent, PictureAttachment, QUICK_REACTIONS, Rgb, SafetyNumber, SyncStatus,
-    extract_urls, generate_sample_png, load_or_create_db_key,
+    extract_urls, generate_sample_png, import_signal_desktop_db, load_or_create_db_key,
+    read_signal_desktop_plaintext_key,
 };
 use signal_presage::{PresageBridge, PresageEvent, parse_chat_target};
 use tempfile::TempDir;
@@ -378,6 +379,50 @@ impl SignalGpuiApp {
             self.controller.status_banner = Some(err.to_string());
         } else {
             self.controller.status_banner = Some("Device unlinked".to_string());
+        }
+    }
+
+    pub fn import_from_signal_desktop(&mut self, custom_key_hex: Option<String>) {
+        let home = match std::env::var("HOME") {
+            Ok(h) => std::path::PathBuf::from(h),
+            Err(_) => {
+                self.controller.status_banner = Some("Could not determine HOME directory".into());
+                return;
+            }
+        };
+        let signal_dir = home.join(".config").join("Signal");
+        let db_path = signal_dir.join("sql").join("db.sqlite");
+        if !db_path.is_file() {
+            self.controller.status_banner = Some(format!(
+                "Signal Desktop database not found at {}",
+                db_path.display()
+            ));
+            return;
+        }
+        let key_hex = custom_key_hex
+            .or_else(|| std::env::var("SIGNAL_DESKTOP_KEY").ok())
+            .or_else(|| {
+                read_signal_desktop_plaintext_key(&signal_dir)
+                    .ok()
+                    .flatten()
+            });
+        let Some(key_hex) = key_hex else {
+            self.controller.status_banner = Some(
+                "Signal Desktop uses OS keyring (safeStorage). Pass your 64-hex SQLCipher key via SIGNAL_DESKTOP_KEY or `signal-rs --import-desktop <key>`".into(),
+            );
+            return;
+        };
+        match import_signal_desktop_db(&db_path, &key_hex, &mut self.controller) {
+            Ok(report) => {
+                self.needs_scroll_bottom = true;
+                self.controller.status_banner = Some(format!(
+                    "Imported {} contacts, {} chats, {} messages from Signal Desktop (read-only)",
+                    report.contacts_imported, report.chats_imported, report.messages_imported
+                ));
+            }
+            Err(err) => {
+                self.controller.status_banner = Some(format!("Desktop import failed: {err}"));
+            }
         }
     }
 
@@ -1980,6 +2025,86 @@ impl SignalGpuiApp {
                                     "Off"
                                 }
                             )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .p_3()
+                            .rounded_lg()
+                            .bg(theme.surface_2)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_primary)
+                                    .child("Message History Import"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("import-desktop-db-btn")
+                                            .flex_1()
+                                            .px_3()
+                                            .py_1p5()
+                                            .rounded_md()
+                                            .bg(theme.accent_signal_blue)
+                                            .text_xs()
+                                            .text_color(theme.text_on_accent)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.import_from_signal_desktop(None);
+                                                this.preferences_open = false;
+                                                cx.notify();
+                                            }))
+                                            .child("Import Signal Desktop DB"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("import-backup-archive-btn")
+                                            .flex_1()
+                                            .px_3()
+                                            .py_1p5()
+                                            .rounded_md()
+                                            .bg(theme.surface_3)
+                                            .text_xs()
+                                            .text_color(theme.text_primary)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(path) = rfd::FileDialog::new()
+                                                    .add_filter(
+                                                        "Signal Backup Archive",
+                                                        &["bin", "backup"],
+                                                    )
+                                                    .pick_file()
+                                                {
+                                                    if let Ok(key) =
+                                                        std::env::var("SIGNAL_BACKUP_KEY")
+                                                    {
+                                                        if let Some(bridge) = &this.presage_bridge {
+                                                            bridge
+                                                                .import_backup_archive(path, key);
+                                                            this.controller.status_banner = Some(
+                                                                "Decrypting Signal Transfer Archive..."
+                                                                    .into(),
+                                                            );
+                                                        }
+                                                    } else {
+                                                        this.controller.status_banner = Some(
+                                                            "Set SIGNAL_BACKUP_KEY (64-hex) to decrypt Transfer Archive".into(),
+                                                        );
+                                                    }
+                                                }
+                                                this.preferences_open = false;
+                                                cx.notify();
+                                            }))
+                                            .child("Import Backup Archive"),
+                                    ),
+                            ),
                     )
                     .child({
                         let link_summary = match &self.controller.link_state {
