@@ -104,6 +104,7 @@ pub struct SignalGpuiApp {
     pub picker_search: String,
     pub skin_tone_menu_open: bool,
     pub playing_voice_message_id: Option<String>,
+    pub reaction_target_message_id: Option<String>,
     pub lightbox_picture: Option<PictureAttachment>,
     pub editing_message_id: Option<String>,
 }
@@ -153,6 +154,7 @@ impl SignalGpuiApp {
             picker_search: String::new(),
             skin_tone_menu_open: false,
             playing_voice_message_id: None,
+            reaction_target_message_id: None,
             lightbox_picture: None,
             editing_message_id: None,
         }
@@ -210,6 +212,7 @@ impl SignalGpuiApp {
                     picker_search: String::new(),
                     skin_tone_menu_open: false,
                     playing_voice_message_id: None,
+                    reaction_target_message_id: None,
                     lightbox_picture: None,
                     editing_message_id: None,
                 };
@@ -385,8 +388,16 @@ impl SignalGpuiApp {
             .controller
             .emojis
             .apply_skin_tone(glyph, self.selected_skin_tone);
-        self.controller.append_emoji_to_composer(&toned);
         self.controller.emojis.record_recent(&toned);
+        if let Some(target_msg_id) = self.reaction_target_message_id.take() {
+            self.toggle_reaction(&target_msg_id, &toned);
+            self.controller.active_picker = ActivePicker::None;
+            if self.form_focus == Some(FormField::PickerSearch) {
+                self.form_focus = None;
+            }
+            return;
+        }
+        self.controller.append_emoji_to_composer(&toned);
     }
 
     pub fn open_lightbox(&mut self, picture: PictureAttachment) {
@@ -1046,6 +1057,7 @@ impl SignalGpuiApp {
 
     pub fn toggle_unified_picker(&mut self) {
         self.attach_menu_open = false;
+        self.reaction_target_message_id = None;
         if matches!(
             self.controller.active_picker,
             ActivePicker::Emoji | ActivePicker::Sticker
@@ -3939,27 +3951,33 @@ impl SignalGpuiApp {
         }
 
         if rx_picker_open {
+            let more_rx_id = msg_id.clone();
             let mut quick_bar = div()
                 .flex()
-                .gap_1()
+                .items_center()
+                .gap_0p5()
                 .px_2()
                 .py_1()
                 .rounded_full()
                 .bg(gpui::rgb(0x16161E))
                 .border_1()
                 .border_color(gpui::rgb(0x2A2A36))
-                .when(msg.is_outgoing, |el| el.self_end());
+                .when(msg.is_outgoing, |el| el.self_end())
+                .when(!msg.is_outgoing, |el| el.self_start());
             for (q_idx, emoji) in QUICK_REACTIONS.iter().enumerate() {
                 let target_id = msg_id.clone();
                 let emoji_str = (*emoji).to_string();
                 quick_bar = quick_bar.child(
                     div()
                         .id(("qrx", idx * 100 + q_idx))
-                        .px_1p5()
-                        .py_0p5()
+                        .size(px(32.0))
                         .rounded_full()
                         .hover(|s| s.bg(gpui::rgb(0x262632)))
-                        .text_base()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .font_family("Noto Color Emoji")
+                        .text_size(px(20.0))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.toggle_reaction(&target_id, &emoji_str);
@@ -3968,6 +3986,24 @@ impl SignalGpuiApp {
                         .child(*emoji),
                 );
             }
+            quick_bar = quick_bar.child(
+                div()
+                    .id(("qrx-more", idx))
+                    .size(px(30.0))
+                    .rounded_full()
+                    .bg(gpui::rgb(0x22222C))
+                    .hover(|s| s.bg(gpui::rgb(0x2E2E3A)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.reaction_target_message_id = Some(more_rx_id.clone());
+                        this.open_picker_tab(PickerTab::Emoji);
+                        cx.notify();
+                    }))
+                    .child(mono_icon("icons/more.svg", px(15.0), theme.text_secondary)),
+            );
             stack = stack.child(quick_bar);
         }
 
@@ -4329,7 +4365,7 @@ impl SignalGpuiApp {
                         .emojis
                         .by_category(self.controller.emoji_category);
                     let mut grid = div().flex().flex_wrap().gap(px(2.0));
-                    for (idx, entry) in entries.into_iter().take(120).enumerate() {
+                    for (idx, entry) in entries.into_iter().enumerate() {
                         let glyph = entry.glyph.to_string();
                         let display = self
                             .controller
@@ -4359,7 +4395,7 @@ impl SignalGpuiApp {
                 } else {
                     let results = self.controller.emojis.search(query);
                     let mut grid = div().flex().flex_wrap().gap(px(2.0));
-                    for (idx, entry) in results.into_iter().take(96).enumerate() {
+                    for (idx, entry) in results.into_iter().enumerate() {
                         let glyph = entry.glyph.to_string();
                         let display = self
                             .controller
