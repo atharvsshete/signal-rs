@@ -6,6 +6,7 @@ pub mod models;
 pub mod service;
 pub mod stickers;
 pub mod storage;
+pub mod sync;
 pub mod theme;
 
 pub use controller::{ActivePicker, AppController};
@@ -20,5 +21,9 @@ pub use service::{
     IncomingEvent, LocalSignalService, PresageConfig, PresageServiceHook, SignalService,
 };
 pub use stickers::{Sticker, StickerPack, StickerRegistry};
-pub use storage::LocalStore;
+pub use storage::{AppPaths, LocalStore};
+pub use sync::{
+    LinkState, SyncDelta, SyncReport, SyncStatus, provisioning_uri, render_qr_ascii,
+    start_link_state,
+};
 pub use theme::{AmoledPalette, ContrastReport, Rgb};

@@ -1,3 +1,4 @@
+use std::fs;
 use std::path::Path;
 
 use chrono::Utc;
@@ -12,7 +13,13 @@ use crate::models::{
 use crate::service::{IncomingEvent, LocalSignalService, SignalService};
 use crate::stickers::{StickerPack, StickerRegistry};
 use crate::storage::LocalStore;
+use crate::sync::{LinkState, SyncReport, SyncStatus, start_link_state};
 use crate::theme::AmoledPalette;
+
+const META_LINK_STATE: &str = "link_state";
+const META_SYNC_STATUS: &str = "sync_status";
+const META_SYNC_CURSOR: &str = "sync_cursor";
+const META_LAST_SYNC_MS: &str = "last_sync_ms";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActivePicker {
@@ -42,6 +49,8 @@ pub struct AppController {
     pub search_query: String,
     pub search_results: Vec<SearchHit>,
     pub status_banner: Option<String>,
+    pub link_state: LinkState,
+    pub sync_status: SyncStatus,
     clock_offset_ms: i64,
 }
 
@@ -78,28 +87,79 @@ impl AppController {
             search_query: String::new(),
             search_results: Vec::new(),
             status_banner: None,
+            link_state: LinkState::Unlinked,
+            sync_status: SyncStatus::Idle,
             clock_offset_ms: 0,
         })
+    }
+
+    fn default_self_contact() -> Contact {
+        Contact {
+            id: "self".into(),
+            name: "You".into(),
+            phone_number: Some("+1-555-0100".into()),
+            avatar_hex: "#2C6BED".into(),
+            is_self: true,
+        }
     }
 
     pub fn new_in_memory(media_root: impl AsRef<Path>) -> CoreResult<Self> {
         let store = LocalStore::open_in_memory()?;
         let media = MediaStore::new(media_root)?;
         let service = Box::new(LocalSignalService::new());
-        let self_contact = Contact {
-            id: "self".into(),
-            name: "You".into(),
-            phone_number: Some("+1-555-0100".into()),
-            avatar_hex: "#2C6BED".into(),
-            is_self: true,
-        };
-        Self::new(store, media, service, self_contact)
+        Self::new(store, media, service, Self::default_self_contact())
+    }
+
+    /// Opens (or creates) the persistent SQLite database and media directory at
+    /// `data_dir`. Demo chats are seeded only when the database has zero chats.
+    pub fn open_persistent(data_dir: impl AsRef<Path>) -> CoreResult<Self> {
+        let data_dir = data_dir.as_ref();
+        fs::create_dir_all(data_dir)?;
+        let store = LocalStore::open(data_dir.join("signal.db"))?;
+        let media = MediaStore::new(data_dir.join("media"))?;
+        let service = Box::new(LocalSignalService::new());
+        let mut ctrl = Self::new(store, media, service, Self::default_self_contact())?;
+        let existing_chats = ctrl.store.list_chats()?;
+        if existing_chats.is_empty() {
+            ctrl.seed_demo_data()?;
+        } else {
+            ctrl.active_chat_id = existing_chats.first().map(|c| c.id.clone());
+        }
+        ctrl.restore_sync_state()?;
+        Ok(ctrl)
+    }
+
+    fn restore_sync_state(&mut self) -> CoreResult<()> {
+        if let Some(raw) = self.store.get_sync_meta(META_LINK_STATE)? {
+            self.link_state = serde_json::from_str::<LinkState>(&raw)?;
+        }
+        if let Some(raw) = self.store.get_sync_meta(META_SYNC_STATUS)? {
+            self.sync_status = serde_json::from_str::<SyncStatus>(&raw)?;
+        } else if let (Some(last_sync_ms), Some(cursor)) = (
+            self.store
+                .get_sync_meta(META_LAST_SYNC_MS)?
+                .and_then(|raw| raw.parse::<i64>().ok()),
+            self.store
+                .get_sync_meta(META_SYNC_CURSOR)?
+                .and_then(|raw| raw.parse::<u64>().ok()),
+        ) {
+            self.sync_status = SyncStatus::Synced {
+                last_sync_ms,
+                cursor,
+            };
+        }
+        Ok(())
     }
 
     /// Creates a pre-populated in-memory controller with 1:1 chats, a group chat,
     /// sample picture attachment, stickers, reactions, and unread count for instant UI preview.
     pub fn with_demo_data(media_root: impl AsRef<Path>) -> CoreResult<Self> {
         let mut ctrl = Self::new_in_memory(media_root)?;
+        ctrl.seed_demo_data()?;
+        Ok(ctrl)
+    }
+
+    fn seed_demo_data(&mut self) -> CoreResult<()> {
         let base_ts = Utc::now().timestamp_millis() - 3_600_000;
 
         let alice = Contact {
@@ -124,7 +184,7 @@ impl AppController {
             is_self: false,
         };
         for c in [&alice, &bob, &maya] {
-            ctrl.store.upsert_contact(c)?;
+            self.store.upsert_contact(c)?;
         }
 
         let chat_alice = Chat {
@@ -145,7 +205,7 @@ impl AppController {
             title: "Rust Signal Devs".into(),
             kind: ChatKind::Group {
                 member_ids: vec![
-                    ctrl.self_contact.id.clone(),
+                    self.self_contact.id.clone(),
                     alice.id.clone(),
                     bob.id.clone(),
                     maya.id.clone(),
@@ -173,12 +233,12 @@ impl AppController {
         };
 
         for chat in [&chat_alice, &chat_rust_group, &chat_bob] {
-            ctrl.store.upsert_chat(chat)?;
+            self.store.upsert_chat(chat)?;
         }
 
         // Seed Alice 1:1 messages including a picture and a sticker
         let png_bytes = generate_sample_png(320, 180, (44, 107, 237))?;
-        let demo_pic = ctrl.media.store_picture(
+        let demo_pic = self.media.store_picture(
             &png_bytes,
             "amoled-preview.png",
             Some("True #000000 AMOLED canvas looks razor sharp!".into()),
@@ -195,7 +255,7 @@ impl AppController {
             ),
             reactions: vec![Reaction {
                 emoji: "💙".into(),
-                sender_id: ctrl.self_contact.id.clone(),
+                sender_id: self.self_contact.id.clone(),
                 timestamp_ms: base_ts + 15_000,
             }],
             status: DeliveryStatus::Read,
@@ -204,8 +264,8 @@ impl AppController {
         let m2 = Message {
             id: "demo-2".into(),
             chat_id: chat_alice.id.clone(),
-            sender_id: ctrl.self_contact.id.clone(),
-            sender_name: ctrl.self_contact.name.clone(),
+            sender_id: self.self_contact.id.clone(),
+            sender_name: self.self_contact.name.clone(),
             timestamp_ms: base_ts + 25_000,
             body: MessageBody::Picture(demo_pic),
             reactions: vec![Reaction {
@@ -216,7 +276,7 @@ impl AppController {
             status: DeliveryStatus::Read,
             is_outgoing: true,
         };
-        let sticker = ctrl
+        let sticker = self
             .stickers
             .find_sticker("signal-privacy-vibes", "priv-lock")?
             .to_ref();
@@ -275,15 +335,15 @@ impl AppController {
             is_outgoing: false,
         };
 
-        ctrl.store.insert_message(&m1, false)?;
-        ctrl.store.insert_message(&m2, false)?;
-        ctrl.store.insert_message(&m3, false)?;
-        ctrl.store.insert_message(&g1, true)?;
-        ctrl.store.insert_message(&g2, true)?;
-        ctrl.store.insert_message(&b1, true)?;
+        self.store.insert_message(&m1, false)?;
+        self.store.insert_message(&m2, false)?;
+        self.store.insert_message(&m3, false)?;
+        self.store.insert_message(&g1, true)?;
+        self.store.insert_message(&g2, true)?;
+        self.store.insert_message(&b1, true)?;
 
-        ctrl.active_chat_id = Some(chat_alice.id);
-        Ok(ctrl)
+        self.active_chat_id = Some(chat_alice.id);
+        Ok(())
     }
 
     fn now_ms(&mut self) -> i64 {
@@ -356,6 +416,23 @@ impl AppController {
             pic.filename, pic.width, pic.height, pic.size_bytes
         ));
         Ok(pic)
+    }
+
+    /// Reads an image file from disk, validates/stores it, and attaches it as
+    /// the pending picture.
+    pub fn attach_picture_file(
+        &mut self,
+        path: impl AsRef<Path>,
+        caption: Option<String>,
+    ) -> CoreResult<PictureAttachment> {
+        let path = path.as_ref();
+        let bytes = fs::read(path)?;
+        let filename = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("attachment")
+            .to_string();
+        self.attach_picture_bytes(&bytes, filename, caption)
     }
 
     pub fn clear_pending_picture(&mut self) {
@@ -472,6 +549,169 @@ impl AppController {
             self.receive_incoming_event(ev)?;
         }
         Ok(count)
+    }
+
+    fn persist_link_state(&self) -> CoreResult<()> {
+        match &self.link_state {
+            LinkState::Unlinked => self.store.delete_sync_meta(META_LINK_STATE),
+            state => {
+                let json = serde_json::to_string(state)?;
+                self.store.set_sync_meta(META_LINK_STATE, &json)
+            }
+        }
+    }
+
+    fn persist_sync_status(&self) -> CoreResult<()> {
+        let json = serde_json::to_string(&self.sync_status)?;
+        self.store.set_sync_meta(META_SYNC_STATUS, &json)
+    }
+
+    fn load_sync_cursor(&self) -> CoreResult<u64> {
+        Ok(self
+            .store
+            .get_sync_meta(META_SYNC_CURSOR)?
+            .and_then(|raw| raw.parse().ok())
+            .unwrap_or(0))
+    }
+
+    /// Begins QR device linking, generating a scannable provisioning URI plus
+    /// QR matrix and terminal-friendly ASCII rendering.
+    pub fn start_device_linking(
+        &mut self,
+        device_name: impl Into<String>,
+    ) -> CoreResult<LinkState> {
+        let state = start_link_state(device_name)?;
+        self.link_state = state.clone();
+        self.persist_link_state()?;
+        Ok(state)
+    }
+
+    /// Completes local device linking and persists the linked device metadata.
+    pub fn complete_local_device_link(&mut self, device_id: u32) -> CoreResult<LinkState> {
+        let device_name = match &self.link_state {
+            LinkState::PendingQr { device_name, .. } | LinkState::Linked { device_name, .. } => {
+                device_name.clone()
+            }
+            LinkState::Unlinked => "signal-rs desktop".to_string(),
+        };
+        let state = LinkState::Linked {
+            device_id,
+            device_name,
+            linked_at_ms: Utc::now().timestamp_millis(),
+        };
+        self.link_state = state.clone();
+        self.persist_link_state()?;
+        Ok(state)
+    }
+
+    /// Unlinks the current device and clears persisted link state.
+    pub fn unlink_device(&mut self) -> CoreResult<()> {
+        self.link_state = LinkState::Unlinked;
+        self.store.delete_sync_meta(META_LINK_STATE)
+    }
+
+    /// Runs a synchronization pass against the backing service, applying
+    /// contacts, chats, messages, reactions, and receipts to local storage.
+    pub fn sync_now(&mut self) -> CoreResult<SyncReport> {
+        self.sync_status = SyncStatus::Syncing;
+        match self.run_sync() {
+            Ok(report) => {
+                self.sync_status = SyncStatus::Synced {
+                    last_sync_ms: report.synced_at_ms,
+                    cursor: report.new_cursor,
+                };
+                self.persist_sync_status()?;
+                Ok(report)
+            }
+            Err(err) => {
+                self.sync_status = SyncStatus::Error(err.to_string());
+                self.persist_sync_status()?;
+                Err(err)
+            }
+        }
+    }
+
+    fn run_sync(&mut self) -> CoreResult<SyncReport> {
+        let cursor = self.load_sync_cursor()?;
+        let delta = self.service.pull_sync_delta(cursor)?;
+        let new_cursor = delta.next_cursor.max(cursor);
+        let mut report = SyncReport {
+            contacts_synced: 0,
+            chats_synced: 0,
+            messages_synced: 0,
+            reactions_synced: 0,
+            receipts_applied: 0,
+            new_cursor,
+            synced_at_ms: 0,
+        };
+
+        for contact in &delta.contacts {
+            self.store.upsert_contact(contact)?;
+            report.contacts_synced += 1;
+        }
+
+        for incoming_chat in &delta.chats {
+            let mut chat = incoming_chat.clone();
+            if let Some(existing) = self.store.get_chat(&chat.id)? {
+                chat.unread_count = existing.unread_count;
+            }
+            self.store.upsert_chat(&chat)?;
+            report.chats_synced += 1;
+        }
+
+        for event in delta.events {
+            self.apply_sync_event(event, &mut report)?;
+        }
+
+        let synced_at_ms = Utc::now().timestamp_millis();
+        report.synced_at_ms = synced_at_ms;
+        self.store
+            .set_sync_meta(META_SYNC_CURSOR, &new_cursor.to_string())?;
+        self.store
+            .set_sync_meta(META_LAST_SYNC_MS, &synced_at_ms.to_string())?;
+        Ok(report)
+    }
+
+    fn apply_sync_event(
+        &mut self,
+        event: IncomingEvent,
+        report: &mut SyncReport,
+    ) -> CoreResult<()> {
+        match event {
+            IncomingEvent::MessageReceived(msg) => {
+                if self.store.get_message(&msg.id)?.is_none() {
+                    let is_active = self.active_chat_id.as_deref() == Some(msg.chat_id.as_str());
+                    self.store.insert_message(&msg, !is_active)?;
+                    report.messages_synced += 1;
+                }
+            }
+            IncomingEvent::ReactionReceived {
+                message_id,
+                emoji,
+                sender_id,
+                remove,
+                timestamp_ms,
+                ..
+            } => {
+                if self.store.get_message(&message_id)?.is_some() {
+                    if remove {
+                        self.store
+                            .remove_reaction(&message_id, &emoji, &sender_id)?;
+                    } else {
+                        self.store
+                            .set_reaction(&message_id, &emoji, &sender_id, timestamp_ms)?;
+                    }
+                    report.reactions_synced += 1;
+                }
+            }
+            IncomingEvent::DeliveryReceipt { message_id, status } => {
+                if self.store.get_message(&message_id)?.is_some() {
+                    self.store.update_delivery_status(&message_id, status)?;
+                    report.receipts_applied += 1;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn set_search_query(&mut self, query: impl Into<String>) -> CoreResult<()> {

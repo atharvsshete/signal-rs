@@ -2,10 +2,11 @@ use std::io::Cursor;
 
 use image::{ImageFormat as RawImageFormat, Rgb as ImgRgb, RgbImage};
 use signal_core::{
-    ActivePicker, AmoledPalette, AppController, Chat, ChatKind, CoreError, DeliveryStatus,
-    EmojiCatalog, EmojiCategory, ImageFormat, IncomingEvent, LocalSignalService, MediaLimits,
-    MediaStore, Message, MessageBody, PresageConfig, PresageServiceHook, Rgb, SignalService,
-    Sticker, StickerPack, generate_sample_png, validate_image_bytes,
+    ActivePicker, AmoledPalette, AppController, AppPaths, Chat, ChatKind, Contact, CoreError,
+    DeliveryStatus, EmojiCatalog, EmojiCategory, ImageFormat, IncomingEvent, LinkState,
+    LocalSignalService, LocalStore, MediaLimits, MediaStore, Message, MessageBody, PresageConfig,
+    PresageServiceHook, Reaction, Rgb, SignalService, Sticker, StickerPack, SyncStatus,
+    generate_sample_png, validate_image_bytes,
 };
 use tempfile::TempDir;
 
@@ -460,4 +461,427 @@ fn service_abstraction_and_ui_state_transitions() {
             message_id: "demo-1".into()
         }
     );
+}
+
+// ============================================================================
+// 7. Persistent Storage: open_persistent, AppPaths, Restart Preservation
+// ============================================================================
+
+#[test]
+fn app_paths_provide_db_and_media_locations() {
+    let paths = AppPaths::new();
+    assert!(paths.db_path().ends_with("signal.db"));
+    assert!(paths.media_dir().ends_with("media"));
+}
+
+#[test]
+fn open_persistent_preserves_chats_messages_pictures_reactions_and_skips_reseed() {
+    let tmp = TempDir::new().unwrap();
+    let mut ctrl = AppController::open_persistent(tmp.path()).unwrap();
+    assert!(tmp.path().join("signal.db").is_file());
+    assert!(tmp.path().join("media").is_dir());
+
+    let initial_chats = ctrl.chats().unwrap().len();
+    assert_eq!(initial_chats, 3);
+
+    // Send an outbound text message and a picture message, then react to both.
+    ctrl.set_composer_text("persisted outbound message");
+    let sent = ctrl.send_current_composer().unwrap().unwrap();
+    let added = ctrl.toggle_reaction(&sent.id, "🚀").unwrap();
+    assert!(added);
+
+    let png = generate_sample_png(48, 32, (234, 88, 12)).unwrap();
+    let pic = ctrl
+        .attach_picture_bytes(&png, "persisted.png", Some("saved caption".into()))
+        .unwrap();
+    let pic_msg = ctrl.send_current_composer().unwrap().unwrap();
+    match &pic_msg.body {
+        MessageBody::Picture(p) => {
+            assert_eq!(p.hash, pic.hash);
+            assert_eq!(p.caption.as_deref(), Some("saved caption"));
+        }
+        other => panic!("expected persisted picture message, got {other:?}"),
+    }
+    let total_messages_before: usize = ctrl
+        .chats()
+        .unwrap()
+        .iter()
+        .map(|c| ctrl.store.list_messages(&c.id).unwrap().len())
+        .sum();
+    drop(ctrl);
+
+    // Reopen the same data directory: everything must survive and demo data
+    // must not be re-seeded.
+    let ctrl2 = AppController::open_persistent(tmp.path()).unwrap();
+    assert_eq!(ctrl2.chats().unwrap().len(), initial_chats);
+    let total_messages_after: usize = ctrl2
+        .chats()
+        .unwrap()
+        .iter()
+        .map(|c| ctrl2.store.list_messages(&c.id).unwrap().len())
+        .sum();
+    assert_eq!(total_messages_after, total_messages_before);
+
+    let restored_sent = ctrl2.store.get_message(&sent.id).unwrap().unwrap();
+    assert_eq!(
+        restored_sent.body,
+        MessageBody::Text("persisted outbound message".into())
+    );
+    assert!(
+        restored_sent
+            .reactions
+            .iter()
+            .any(|r| r.emoji == "🚀" && r.sender_id == "self")
+    );
+
+    let restored_pic = ctrl2.store.get_message(&pic_msg.id).unwrap().unwrap();
+    match restored_pic.body {
+        MessageBody::Picture(p) => {
+            assert_eq!(p.hash, pic.hash);
+            assert_eq!(p.filename, "persisted.png");
+            let bytes = ctrl2.media.read_bytes(&p.hash, p.format).unwrap();
+            assert_eq!(bytes, png);
+        }
+        other => panic!("expected restored picture, got {other:?}"),
+    }
+}
+
+// ============================================================================
+// 8. QR Device Linking: QR Generation & Persistence
+// ============================================================================
+
+#[test]
+fn qr_device_linking_generates_scannable_qr_and_persists_across_restart() {
+    let tmp = TempDir::new().unwrap();
+    let mut ctrl = AppController::open_persistent(tmp.path()).unwrap();
+    assert_eq!(ctrl.link_state, LinkState::Unlinked);
+
+    let pending = ctrl.start_device_linking("My Desktop").unwrap();
+    match &pending {
+        LinkState::PendingQr {
+            provisioning_uri,
+            qr_matrix,
+            qr_ascii,
+            device_name,
+        } => {
+            assert_eq!(device_name, "My Desktop");
+            assert!(provisioning_uri.starts_with("sgnl://linkdevice?"));
+            assert!(provisioning_uri.contains("device_name=My%20Desktop"));
+            assert!(!qr_matrix.is_empty());
+            let width = qr_matrix[0].len();
+            assert!(width >= 21);
+            assert!(qr_matrix.iter().all(|row| row.len() == width));
+            assert!(
+                qr_matrix.iter().flatten().any(|dark| *dark),
+                "QR matrix must contain dark modules"
+            );
+            assert!(
+                qr_matrix.iter().flatten().any(|dark| !*dark),
+                "QR matrix must contain light modules"
+            );
+            assert!(!qr_ascii.is_empty());
+            assert!(qr_ascii.contains('█') || qr_ascii.contains('▀') || qr_ascii.contains('▄'));
+        }
+        other => panic!("expected PendingQr, got {other:?}"),
+    }
+    assert_eq!(ctrl.link_state, pending);
+
+    let linked = ctrl.complete_local_device_link(4242).unwrap();
+    match &linked {
+        LinkState::Linked {
+            device_id,
+            device_name,
+            linked_at_ms,
+        } => {
+            assert_eq!(*device_id, 4242);
+            assert_eq!(device_name, "My Desktop");
+            assert!(*linked_at_ms > 0);
+        }
+        other => panic!("expected Linked, got {other:?}"),
+    }
+    drop(ctrl);
+
+    // Linking persists across restart.
+    let mut reopened = AppController::open_persistent(tmp.path()).unwrap();
+    assert_eq!(reopened.link_state, linked);
+
+    // Unlinking clears persisted state.
+    reopened.unlink_device().unwrap();
+    assert_eq!(reopened.link_state, LinkState::Unlinked);
+    drop(reopened);
+    let reopened_again = AppController::open_persistent(tmp.path()).unwrap();
+    assert_eq!(reopened_again.link_state, LinkState::Unlinked);
+}
+
+// ============================================================================
+// 9. Sync Engine: Pull Delta, Dedup, Unread Counts, Cursor Persistence
+// ============================================================================
+
+#[test]
+fn sync_engine_applies_delta_deduplicates_and_persists_cursor() {
+    let tmp = TempDir::new().unwrap();
+    let store = LocalStore::open(tmp.path().join("signal.db")).unwrap();
+    let media = MediaStore::new(tmp.path().join("media")).unwrap();
+    let mut svc = LocalSignalService::new();
+
+    let alice = Contact {
+        id: "contact-alice".into(),
+        name: "Alice Sync".into(),
+        phone_number: Some("+1-555-0101".into()),
+        avatar_hex: "#2C6BED".into(),
+        is_self: false,
+    };
+    let bob = Contact {
+        id: "contact-bob".into(),
+        name: "Bob Sync".into(),
+        phone_number: Some("+1-555-0102".into()),
+        avatar_hex: "#7C3AED".into(),
+        is_self: false,
+    };
+    let active_chat = Chat {
+        id: "sync-active".into(),
+        title: "Alice Sync".into(),
+        kind: ChatKind::Direct {
+            peer_id: alice.id.clone(),
+        },
+        unread_count: 0,
+        last_message_preview: None,
+        last_message_at: None,
+        avatar_hex: "#2C6BED".into(),
+        pinned: false,
+        muted: false,
+    };
+    let inactive_chat = Chat {
+        id: "sync-inactive".into(),
+        title: "Bob Sync".into(),
+        kind: ChatKind::Direct {
+            peer_id: bob.id.clone(),
+        },
+        unread_count: 0,
+        last_message_preview: None,
+        last_message_at: None,
+        avatar_hex: "#7C3AED".into(),
+        pinned: false,
+        muted: false,
+    };
+    let msg_active = Message {
+        id: "sync-msg-active".into(),
+        chat_id: active_chat.id.clone(),
+        sender_id: alice.id.clone(),
+        sender_name: alice.name.clone(),
+        timestamp_ms: 1_800_000_000_000,
+        body: MessageBody::Text("active chat sync".into()),
+        reactions: vec![Reaction {
+            emoji: "👍".into(),
+            sender_id: "self".into(),
+            timestamp_ms: 1_800_000_000_500,
+        }],
+        status: DeliveryStatus::Sent,
+        is_outgoing: false,
+    };
+    let msg_inactive = Message {
+        id: "sync-msg-inactive".into(),
+        chat_id: inactive_chat.id.clone(),
+        sender_id: bob.id.clone(),
+        sender_name: bob.name.clone(),
+        timestamp_ms: 1_800_000_001_000,
+        body: MessageBody::Text("inactive chat sync".into()),
+        reactions: Vec::new(),
+        status: DeliveryStatus::Sent,
+        is_outgoing: false,
+    };
+
+    let cursor = svc.enqueue_sync_batch(
+        vec![alice.clone(), bob.clone()],
+        vec![active_chat.clone(), inactive_chat.clone()],
+        vec![
+            IncomingEvent::MessageReceived(msg_active.clone()),
+            IncomingEvent::MessageReceived(msg_inactive.clone()),
+            // Duplicate message ID must be ignored.
+            IncomingEvent::MessageReceived(msg_inactive.clone()),
+            IncomingEvent::ReactionReceived {
+                chat_id: inactive_chat.id.clone(),
+                message_id: msg_inactive.id.clone(),
+                emoji: "🔥".into(),
+                sender_id: alice.id.clone(),
+                remove: false,
+                timestamp_ms: 1_800_000_001_500,
+            },
+            IncomingEvent::DeliveryReceipt {
+                message_id: msg_active.id.clone(),
+                status: DeliveryStatus::Delivered,
+            },
+        ],
+    );
+    assert_eq!(cursor, 1);
+
+    let self_contact = Contact {
+        id: "self".into(),
+        name: "You".into(),
+        phone_number: Some("+1-555-0100".into()),
+        avatar_hex: "#2C6BED".into(),
+        is_self: true,
+    };
+    let mut ctrl = AppController::new(store, media, Box::new(svc), self_contact).unwrap();
+    ctrl.active_chat_id = Some(active_chat.id.clone());
+
+    let report = ctrl.sync_now().unwrap();
+    assert_eq!(report.contacts_synced, 2);
+    assert_eq!(report.chats_synced, 2);
+    assert_eq!(report.messages_synced, 2);
+    assert_eq!(report.reactions_synced, 1);
+    assert_eq!(report.receipts_applied, 1);
+    assert_eq!(report.new_cursor, 1);
+    assert!(report.synced_at_ms > 0);
+    assert_eq!(
+        ctrl.sync_status,
+        SyncStatus::Synced {
+            last_sync_ms: report.synced_at_ms,
+            cursor: 1,
+        }
+    );
+
+    // Contacts and chats upserted.
+    assert!(
+        ctrl.store
+            .list_contacts()
+            .unwrap()
+            .iter()
+            .any(|c| c.id == alice.id)
+    );
+    assert!(ctrl.store.get_chat(&active_chat.id).unwrap().is_some());
+    assert!(ctrl.store.get_chat(&inactive_chat.id).unwrap().is_some());
+
+    // Active chat does not gain unread; inactive chat gains exactly 1 despite duplicate.
+    assert_eq!(
+        ctrl.store
+            .get_chat(&active_chat.id)
+            .unwrap()
+            .unwrap()
+            .unread_count,
+        0
+    );
+    assert_eq!(
+        ctrl.store
+            .get_chat(&inactive_chat.id)
+            .unwrap()
+            .unwrap()
+            .unread_count,
+        1
+    );
+    assert_eq!(
+        ctrl.store.list_messages(&inactive_chat.id).unwrap().len(),
+        1
+    );
+
+    // Message bodies/reactions and delivery receipt applied.
+    let stored_active = ctrl.store.get_message(&msg_active.id).unwrap().unwrap();
+    assert_eq!(stored_active.status, DeliveryStatus::Delivered);
+    assert!(
+        stored_active
+            .reactions
+            .iter()
+            .any(|r| r.emoji == "👍" && r.sender_id == "self")
+    );
+    let stored_inactive = ctrl.store.get_message(&msg_inactive.id).unwrap().unwrap();
+    assert!(
+        stored_inactive
+            .reactions
+            .iter()
+            .any(|r| r.emoji == "🔥" && r.sender_id == alice.id)
+    );
+
+    // Cursor and last sync time persisted in SQLite sync_state.
+    assert_eq!(
+        ctrl.store.get_sync_meta("sync_cursor").unwrap().as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        ctrl.store.get_sync_meta("last_sync_ms").unwrap(),
+        Some(report.synced_at_ms.to_string())
+    );
+    drop(ctrl);
+
+    // Restart restores sync status/cursor and preserves synced data.
+    let mut reopened = AppController::open_persistent(tmp.path()).unwrap();
+    assert_eq!(
+        reopened.sync_status,
+        SyncStatus::Synced {
+            last_sync_ms: report.synced_at_ms,
+            cursor: 1,
+        }
+    );
+    assert_eq!(
+        reopened
+            .store
+            .get_chat(&inactive_chat.id)
+            .unwrap()
+            .unwrap()
+            .unread_count,
+        1
+    );
+    // A subsequent sync with the persisted cursor does not re-apply old data.
+    let next_report = reopened.sync_now().unwrap();
+    assert_eq!(next_report.new_cursor, 1);
+    assert_eq!(next_report.messages_synced, 0);
+    assert_eq!(
+        reopened
+            .store
+            .get_chat(&inactive_chat.id)
+            .unwrap()
+            .unwrap()
+            .unread_count,
+        1
+    );
+}
+
+#[test]
+fn presage_sync_requires_linking() {
+    let mut hook = PresageServiceHook::new(PresageConfig::default());
+    let err = hook.pull_sync_delta(0).unwrap_err();
+    assert!(matches!(err, CoreError::Service(_)));
+    assert!(err.to_string().contains("not linked"));
+
+    hook.set_linked(true);
+    let delta = hook.pull_sync_delta(7).unwrap();
+    assert_eq!(delta.next_cursor, 7);
+    assert!(delta.contacts.is_empty());
+    assert!(delta.chats.is_empty());
+    assert!(delta.events.is_empty());
+}
+
+// ============================================================================
+// 10. attach_picture_file: Read Real PNG From Disk
+// ============================================================================
+
+#[test]
+fn attach_picture_file_reads_png_from_disk() {
+    let tmp = TempDir::new().unwrap();
+    let png = generate_sample_png(40, 30, (8, 145, 178)).unwrap();
+    let src_path = tmp.path().join("from-disk.png");
+    std::fs::write(&src_path, &png).unwrap();
+
+    let mut ctrl = AppController::new_in_memory(tmp.path().join("media")).unwrap();
+    let att = ctrl
+        .attach_picture_file(&src_path, Some("Disk caption".into()))
+        .unwrap();
+    assert_eq!(att.filename, "from-disk.png");
+    assert_eq!(att.format, ImageFormat::Png);
+    assert_eq!(att.width, 40);
+    assert_eq!(att.height, 30);
+    assert_eq!(att.size_bytes, png.len() as u64);
+    assert_eq!(att.caption.as_deref(), Some("Disk caption"));
+    assert_eq!(ctrl.pending_picture.as_ref(), Some(&att));
+    assert!(ctrl.media.exists(&att.hash, ImageFormat::Png));
+    assert_eq!(
+        ctrl.media.read_bytes(&att.hash, ImageFormat::Png).unwrap(),
+        png
+    );
+
+    // Missing file surfaces a clean IO error.
+    let missing = tmp.path().join("does-not-exist.png");
+    assert!(matches!(
+        ctrl.attach_picture_file(&missing, None),
+        Err(CoreError::Io(_))
+    ));
 }

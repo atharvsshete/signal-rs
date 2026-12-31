@@ -1,11 +1,45 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use directories::ProjectDirs;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
     Chat, ChatKind, Contact, DeliveryStatus, Message, MessageBody, Reaction, SearchHit,
 };
+
+/// Platform-aware application data paths with a safe local fallback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppPaths {
+    data_dir: PathBuf,
+}
+
+impl AppPaths {
+    pub fn new() -> Self {
+        let data_dir = ProjectDirs::from("org", "signal-rs", "signal-rs")
+            .map(|dirs| dirs.data_dir().to_path_buf())
+            .unwrap_or_else(|| PathBuf::from(".signal-rs"));
+        Self { data_dir }
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        self.data_dir.join("signal.db")
+    }
+
+    pub fn media_dir(&self) -> PathBuf {
+        self.data_dir.join("media")
+    }
+}
+
+impl Default for AppPaths {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 pub struct LocalStore {
     conn: Connection,
@@ -82,8 +116,40 @@ impl LocalStore {
                 timestamp_ms INTEGER NOT NULL,
                 PRIMARY KEY (message_id, emoji, sender_id)
             );
+
+            CREATE TABLE IF NOT EXISTS sync_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             ",
         )?;
+        Ok(())
+    }
+
+    pub fn get_sync_meta(&self, key: &str) -> CoreResult<Option<String>> {
+        let value = self
+            .conn
+            .query_row(
+                "SELECT value FROM sync_state WHERE key = ?1",
+                params![key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(value)
+    }
+
+    pub fn set_sync_meta(&self, key: &str, value: &str) -> CoreResult<()> {
+        self.conn.execute(
+            "INSERT INTO sync_state (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_sync_meta(&self, key: &str) -> CoreResult<()> {
+        self.conn
+            .execute("DELETE FROM sync_state WHERE key = ?1", params![key])?;
         Ok(())
     }
 
@@ -484,6 +550,36 @@ impl LocalStore {
             params![message_id, emoji, sender_id, timestamp_ms],
         )?;
         Ok(true)
+    }
+
+    /// Inserts or replaces a reaction without toggling it.
+    pub fn set_reaction(
+        &self,
+        message_id: &str,
+        emoji: &str,
+        sender_id: &str,
+        timestamp_ms: i64,
+    ) -> CoreResult<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO reactions (message_id, emoji, sender_id, timestamp_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![message_id, emoji, sender_id, timestamp_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Removes a reaction if present.
+    pub fn remove_reaction(
+        &self,
+        message_id: &str,
+        emoji: &str,
+        sender_id: &str,
+    ) -> CoreResult<()> {
+        self.conn.execute(
+            "DELETE FROM reactions WHERE message_id = ?1 AND emoji = ?2 AND sender_id = ?3",
+            params![message_id, emoji, sender_id],
+        )?;
+        Ok(())
     }
 
     pub fn update_delivery_status(

@@ -1,11 +1,13 @@
 use std::collections::VecDeque;
 
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::{CoreError, CoreResult};
-use crate::models::{DeliveryStatus, Message, MessageBody};
+use crate::models::{Chat, Contact, DeliveryStatus, Message, MessageBody};
+use crate::sync::SyncDelta;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IncomingEvent {
     MessageReceived(Message),
     ReactionReceived {
@@ -50,6 +52,27 @@ pub trait SignalService: Send {
     ) -> CoreResult<()>;
 
     fn drain_incoming(&mut self) -> Vec<IncomingEvent>;
+
+    /// Pulls incremental sync data strictly after `since_cursor`.
+    ///
+    /// The default implementation drains pending incoming events and keeps the
+    /// cursor unchanged.
+    fn pull_sync_delta(&mut self, since_cursor: u64) -> CoreResult<SyncDelta> {
+        Ok(SyncDelta {
+            contacts: Vec::new(),
+            chats: Vec::new(),
+            events: self.drain_incoming(),
+            next_cursor: since_cursor,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SyncBatch {
+    cursor: u64,
+    contacts: Vec<Contact>,
+    chats: Vec<Chat>,
+    events: Vec<IncomingEvent>,
 }
 
 /// Deterministic local/in-memory Signal transport.
@@ -58,6 +81,8 @@ pub struct LocalSignalService {
     next_seq: u64,
     incoming: VecDeque<IncomingEvent>,
     sent_log: Vec<Message>,
+    sync_batches: VecDeque<SyncBatch>,
+    next_sync_cursor: u64,
 }
 
 impl LocalSignalService {
@@ -96,6 +121,35 @@ impl LocalSignalService {
 
     pub fn sent_messages(&self) -> &[Message] {
         &self.sent_log
+    }
+
+    /// Queues a sync batch that will be returned by `pull_sync_delta` and
+    /// advances the synthetic server cursor. Returns the batch cursor.
+    pub fn enqueue_sync_batch(
+        &mut self,
+        contacts: Vec<Contact>,
+        chats: Vec<Chat>,
+        events: Vec<IncomingEvent>,
+    ) -> u64 {
+        self.next_sync_cursor += 1;
+        let cursor = self.next_sync_cursor;
+        self.sync_batches.push_back(SyncBatch {
+            cursor,
+            contacts,
+            chats,
+            events,
+        });
+        cursor
+    }
+
+    /// Queues a [`SyncDelta`] as the next sync batch, replacing its cursor with
+    /// the next synthetic server cursor.
+    pub fn enqueue_sync_delta(&mut self, delta: SyncDelta) -> u64 {
+        self.enqueue_sync_batch(delta.contacts, delta.chats, delta.events)
+    }
+
+    pub fn latest_sync_cursor(&self) -> u64 {
+        self.next_sync_cursor
     }
 }
 
@@ -142,6 +196,31 @@ impl SignalService for LocalSignalService {
 
     fn drain_incoming(&mut self) -> Vec<IncomingEvent> {
         self.incoming.drain(..).collect()
+    }
+
+    fn pull_sync_delta(&mut self, since_cursor: u64) -> CoreResult<SyncDelta> {
+        let mut delta = SyncDelta {
+            next_cursor: since_cursor,
+            ..Default::default()
+        };
+
+        while let Some(front) = self.sync_batches.front() {
+            if front.cursor <= since_cursor {
+                self.sync_batches.pop_front();
+                continue;
+            }
+            let batch = self
+                .sync_batches
+                .pop_front()
+                .expect("front checked immediately above");
+            delta.contacts.extend(batch.contacts);
+            delta.chats.extend(batch.chats);
+            delta.events.extend(batch.events);
+            delta.next_cursor = delta.next_cursor.max(batch.cursor);
+        }
+
+        delta.events.extend(self.drain_incoming());
+        Ok(delta)
     }
 }
 
@@ -193,6 +272,10 @@ impl PresageServiceHook {
             self.config.staging_server
         )
     }
+
+    pub fn set_linked(&mut self, linked: bool) {
+        self.linked = linked;
+    }
 }
 
 impl SignalService for PresageServiceHook {
@@ -229,5 +312,18 @@ impl SignalService for PresageServiceHook {
 
     fn drain_incoming(&mut self) -> Vec<IncomingEvent> {
         Vec::new()
+    }
+
+    fn pull_sync_delta(&mut self, since_cursor: u64) -> CoreResult<SyncDelta> {
+        if !self.linked {
+            return Err(CoreError::Service(
+                "presage device is not linked yet; complete QR device linking before syncing"
+                    .into(),
+            ));
+        }
+        Ok(SyncDelta {
+            next_cursor: since_cursor,
+            ..Default::default()
+        })
     }
 }
