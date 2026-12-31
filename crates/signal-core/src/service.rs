@@ -7,9 +7,15 @@ use crate::error::{CoreError, CoreResult};
 use crate::models::{Chat, Contact, DeliveryStatus, Message, MessageBody};
 use crate::sync::SyncDelta;
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IncomingEvent {
     MessageReceived(Message),
+    TypingIndicator {
+        chat_id: String,
+        sender_name: String,
+        is_typing: bool,
+    },
     ReactionReceived {
         chat_id: String,
         message_id: String,
@@ -113,6 +119,10 @@ impl LocalSignalService {
             reactions: Vec::new(),
             status: DeliveryStatus::Delivered,
             is_outgoing: false,
+            reply_to: None,
+            edited_at_ms: None,
+            deleted: false,
+            expires_at_ms: None,
         };
         self.incoming
             .push_back(IncomingEvent::MessageReceived(msg.clone()));
@@ -177,6 +187,10 @@ impl SignalService for LocalSignalService {
             reactions: Vec::new(),
             status: DeliveryStatus::Sent,
             is_outgoing: true,
+            reply_to: None,
+            edited_at_ms: None,
+            deleted: false,
+            expires_at_ms: None,
         };
         self.sent_log.push(msg.clone());
         Ok(msg)
@@ -247,6 +261,16 @@ impl Default for PresageConfig {
 pub struct PresageServiceHook {
     config: PresageConfig,
     linked: bool,
+    queued_test_envelopes: Vec<String>,
+    attachment_cdn_metadata: Vec<AttachmentCdnMetadata>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentCdnMetadata {
+    pub hash: String,
+    pub cdn_id: u64,
+    pub key: Vec<u8>,
+    pub digest: Vec<u8>,
 }
 
 impl PresageServiceHook {
@@ -254,6 +278,8 @@ impl PresageServiceHook {
         Self {
             config,
             linked: false,
+            queued_test_envelopes: Vec::new(),
+            attachment_cdn_metadata: Vec::new(),
         }
     }
 
@@ -275,6 +301,28 @@ impl PresageServiceHook {
 
     pub fn set_linked(&mut self, linked: bool) {
         self.linked = linked;
+    }
+
+    pub fn complete_qr_handshake(&mut self, _device_id: u32) {
+        self.linked = true;
+    }
+
+    pub fn queue_test_envelope(&mut self, chat_id: &str, text: &str) -> CoreResult<()> {
+        self.queued_test_envelopes
+            .push(format!("{chat_id}: {text}"));
+        Ok(())
+    }
+
+    pub fn queue_attachment_cdn_metadata(&mut self, metadata: AttachmentCdnMetadata) {
+        self.attachment_cdn_metadata.push(metadata);
+    }
+
+    pub fn attachment_cdn_metadata(&self) -> &[AttachmentCdnMetadata] {
+        &self.attachment_cdn_metadata
+    }
+
+    pub fn queued_test_envelopes(&self) -> &[String] {
+        &self.queued_test_envelopes
     }
 }
 

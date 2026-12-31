@@ -43,6 +43,7 @@ fn chat_1on1_and_group_send_receive_unread_and_ordering() {
         avatar_hex: "#2C6BED".into(),
         pinned: false,
         muted: false,
+        disappearing_timer_secs: None,
     };
     let group = Chat {
         id: "grp-rust".into(),
@@ -56,6 +57,7 @@ fn chat_1on1_and_group_send_receive_unread_and_ordering() {
         avatar_hex: "#EA580C".into(),
         pinned: false,
         muted: false,
+        disappearing_timer_secs: None,
     };
 
     ctrl.create_chat(direct).unwrap();
@@ -84,6 +86,10 @@ fn chat_1on1_and_group_send_receive_unread_and_ordering() {
             reactions: Vec::new(),
             status: DeliveryStatus::Delivered,
             is_outgoing: false,
+            reply_to: None,
+            edited_at_ms: None,
+            deleted: false,
+            expires_at_ms: None,
         };
         ctrl.receive_incoming_event(IncomingEvent::MessageReceived(incoming))
             .unwrap();
@@ -116,6 +122,10 @@ fn chat_1on1_and_group_send_receive_unread_and_ordering() {
         reactions: Vec::new(),
         status: DeliveryStatus::Delivered,
         is_outgoing: false,
+        reply_to: None,
+        edited_at_ms: None,
+        deleted: false,
+        expires_at_ms: None,
     };
     ctrl.receive_incoming_event(IncomingEvent::MessageReceived(older))
         .unwrap();
@@ -650,6 +660,7 @@ fn sync_engine_applies_delta_deduplicates_and_persists_cursor() {
         avatar_hex: "#2C6BED".into(),
         pinned: false,
         muted: false,
+        disappearing_timer_secs: None,
     };
     let inactive_chat = Chat {
         id: "sync-inactive".into(),
@@ -663,6 +674,7 @@ fn sync_engine_applies_delta_deduplicates_and_persists_cursor() {
         avatar_hex: "#7C3AED".into(),
         pinned: false,
         muted: false,
+        disappearing_timer_secs: None,
     };
     let msg_active = Message {
         id: "sync-msg-active".into(),
@@ -678,6 +690,10 @@ fn sync_engine_applies_delta_deduplicates_and_persists_cursor() {
         }],
         status: DeliveryStatus::Sent,
         is_outgoing: false,
+        reply_to: None,
+        edited_at_ms: None,
+        deleted: false,
+        expires_at_ms: None,
     };
     let msg_inactive = Message {
         id: "sync-msg-inactive".into(),
@@ -689,6 +705,10 @@ fn sync_engine_applies_delta_deduplicates_and_persists_cursor() {
         reactions: Vec::new(),
         status: DeliveryStatus::Sent,
         is_outgoing: false,
+        reply_to: None,
+        edited_at_ms: None,
+        deleted: false,
+        expires_at_ms: None,
     };
 
     let cursor = svc.enqueue_sync_batch(

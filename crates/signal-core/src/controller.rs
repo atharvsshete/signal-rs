@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -8,7 +9,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::media::{MediaStore, generate_sample_png};
 use crate::models::{
     Chat, ChatKind, Contact, DeliveryStatus, Message, MessageBody, PictureAttachment, Reaction,
-    SearchHit,
+    ReplyQuote, SearchHit, VoiceNoteAttachment,
 };
 use crate::service::{IncomingEvent, LocalSignalService, SignalService};
 use crate::stickers::{StickerPack, StickerRegistry};
@@ -20,6 +21,7 @@ const META_LINK_STATE: &str = "link_state";
 const META_SYNC_STATUS: &str = "sync_status";
 const META_SYNC_CURSOR: &str = "sync_cursor";
 const META_LAST_SYNC_MS: &str = "last_sync_ms";
+const META_READ_RECEIPTS_ENABLED: &str = "read_receipts_enabled";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActivePicker {
@@ -27,6 +29,14 @@ pub enum ActivePicker {
     Emoji,
     Sticker,
     Reaction { message_id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationEvent {
+    pub chat_id: String,
+    pub chat_title: String,
+    pub sender_name: String,
+    pub preview: String,
 }
 
 /// UI-agnostic application controller shared by both Iced and GPUI frontends.
@@ -52,6 +62,10 @@ pub struct AppController {
     pub link_state: LinkState,
     pub sync_status: SyncStatus,
     clock_offset_ms: i64,
+    pub reply_target: Option<ReplyQuote>,
+    pub typing_peers: HashMap<String, Vec<String>>,
+    pub read_receipts_enabled: bool,
+    pending_notifications: Vec<NotificationEvent>,
 }
 
 impl AppController {
@@ -90,6 +104,10 @@ impl AppController {
             link_state: LinkState::Unlinked,
             sync_status: SyncStatus::Idle,
             clock_offset_ms: 0,
+            reply_target: None,
+            typing_peers: HashMap::new(),
+            read_receipts_enabled: true,
+            pending_notifications: Vec::new(),
         })
     }
 
@@ -129,7 +147,27 @@ impl AppController {
         Ok(ctrl)
     }
 
+    pub fn open_encrypted_persistent(data_dir: impl AsRef<Path>, key: &str) -> CoreResult<Self> {
+        let data_dir = data_dir.as_ref();
+        fs::create_dir_all(data_dir)?;
+        let store = LocalStore::open_encrypted(data_dir.join("signal.db"), key)?;
+        let media = MediaStore::new(data_dir.join("media"))?;
+        let service = Box::new(LocalSignalService::new());
+        let mut ctrl = Self::new(store, media, service, Self::default_self_contact())?;
+        let existing_chats = ctrl.store.list_chats()?;
+        if existing_chats.is_empty() {
+            ctrl.seed_demo_data()?;
+        } else {
+            ctrl.active_chat_id = existing_chats.first().map(|c| c.id.clone());
+        }
+        ctrl.restore_sync_state()?;
+        Ok(ctrl)
+    }
+
     fn restore_sync_state(&mut self) -> CoreResult<()> {
+        if let Some(raw) = self.store.get_sync_meta(META_READ_RECEIPTS_ENABLED)? {
+            self.read_receipts_enabled = raw != "false";
+        }
         if let Some(raw) = self.store.get_sync_meta(META_LINK_STATE)? {
             self.link_state = serde_json::from_str::<LinkState>(&raw)?;
         }
@@ -199,6 +237,7 @@ impl AppController {
             avatar_hex: "#2C6BED".into(),
             pinned: true,
             muted: false,
+            disappearing_timer_secs: None,
         };
         let chat_rust_group = Chat {
             id: "chat-rust-devs".into(),
@@ -217,6 +256,7 @@ impl AppController {
             avatar_hex: "#EA580C".into(),
             pinned: false,
             muted: false,
+            disappearing_timer_secs: None,
         };
         let chat_bob = Chat {
             id: "chat-bob".into(),
@@ -230,6 +270,7 @@ impl AppController {
             avatar_hex: "#7C3AED".into(),
             pinned: false,
             muted: false,
+            disappearing_timer_secs: None,
         };
 
         for chat in [&chat_alice, &chat_rust_group, &chat_bob] {
@@ -260,6 +301,10 @@ impl AppController {
             }],
             status: DeliveryStatus::Read,
             is_outgoing: false,
+            reply_to: None,
+            edited_at_ms: None,
+            deleted: false,
+            expires_at_ms: None,
         };
         let m2 = Message {
             id: "demo-2".into(),
@@ -275,6 +320,10 @@ impl AppController {
             }],
             status: DeliveryStatus::Read,
             is_outgoing: true,
+            reply_to: None,
+            edited_at_ms: None,
+            deleted: false,
+            expires_at_ms: None,
         };
         let sticker = self
             .stickers
@@ -290,6 +339,10 @@ impl AppController {
             reactions: Vec::new(),
             status: DeliveryStatus::Read,
             is_outgoing: false,
+            reply_to: None,
+            edited_at_ms: None,
+            deleted: false,
+            expires_at_ms: None,
         };
 
         // Group chat messages (with unread count)
@@ -309,6 +362,10 @@ impl AppController {
             }],
             status: DeliveryStatus::Delivered,
             is_outgoing: false,
+            reply_to: None,
+            edited_at_ms: None,
+            deleted: false,
+            expires_at_ms: None,
         };
         let g2 = Message {
             id: "demo-g2".into(),
@@ -320,6 +377,10 @@ impl AppController {
             reactions: Vec::new(),
             status: DeliveryStatus::Delivered,
             is_outgoing: false,
+            reply_to: None,
+            edited_at_ms: None,
+            deleted: false,
+            expires_at_ms: None,
         };
 
         // Bob direct message
@@ -333,6 +394,10 @@ impl AppController {
             reactions: Vec::new(),
             status: DeliveryStatus::Delivered,
             is_outgoing: false,
+            reply_to: None,
+            edited_at_ms: None,
+            deleted: false,
+            expires_at_ms: None,
         };
 
         self.store.insert_message(&m1, false)?;
@@ -440,6 +505,109 @@ impl AppController {
         self.status_banner = None;
     }
 
+    pub fn set_reply_target(&mut self, message_id: &str) -> CoreResult<()> {
+        let message = self
+            .store
+            .get_message(message_id)?
+            .ok_or_else(|| CoreError::MessageNotFound(message_id.to_string()))?;
+        self.reply_target = Some(ReplyQuote {
+            message_id: message.id,
+            sender_name: message.sender_name,
+            preview_text: message.body.preview_text(),
+        });
+        Ok(())
+    }
+
+    pub fn clear_reply_target(&mut self) {
+        self.reply_target = None;
+    }
+
+    pub fn edit_message(&mut self, message_id: &str, new_text: &str) -> CoreResult<()> {
+        self.store
+            .edit_message(message_id, new_text, Utc::now().timestamp_millis())
+    }
+
+    pub fn delete_message(&mut self, message_id: &str) -> CoreResult<()> {
+        self.store.delete_message(message_id)
+    }
+
+    pub fn set_disappearing_timer(&mut self, chat_id: &str, secs: u64) -> CoreResult<()> {
+        let mut chat = self
+            .store
+            .get_chat(chat_id)?
+            .ok_or_else(|| CoreError::ChatNotFound(chat_id.to_string()))?;
+        chat.disappearing_timer_secs = if secs == 0 { None } else { Some(secs) };
+        self.store.upsert_chat(&chat)
+    }
+
+    pub fn purge_expired_messages(&mut self, now_ms: i64) -> CoreResult<usize> {
+        self.store.purge_expired_messages(now_ms)
+    }
+
+    pub fn set_read_receipts_enabled(&mut self, enabled: bool) -> CoreResult<()> {
+        self.read_receipts_enabled = enabled;
+        self.store.set_sync_meta(
+            META_READ_RECEIPTS_ENABLED,
+            if enabled { "true" } else { "false" },
+        )
+    }
+
+    pub fn import_sticker_pack_json(&mut self, json: &str) -> CoreResult<StickerPack> {
+        self.stickers.import_pack_from_json(json)
+    }
+
+    pub fn send_file_attachment(&mut self, path: impl AsRef<Path>) -> CoreResult<Message> {
+        let path = path.as_ref();
+        let bytes = fs::read(path)?;
+        let filename = path
+            .file_name()
+            .and_then(|v| v.to_str())
+            .unwrap_or("attachment")
+            .to_string();
+        let attachment =
+            self.media
+                .store_generic_file(&bytes, filename, "application/octet-stream")?;
+        self.send_attachment_body(MessageBody::File(attachment))
+    }
+
+    pub fn send_voice_note(&mut self, duration_secs: u32, bytes: &[u8]) -> CoreResult<Message> {
+        let file = self
+            .media
+            .store_generic_file(bytes, "voice-note.ogg", "audio/ogg")?;
+        let voice = VoiceNoteAttachment {
+            hash: file.hash,
+            filename: file.filename,
+            duration_secs,
+            size_bytes: file.size_bytes,
+            waveform: Vec::new(),
+        };
+        self.send_attachment_body(MessageBody::VoiceNote(voice))
+    }
+
+    fn send_attachment_body(&mut self, body: MessageBody) -> CoreResult<Message> {
+        let chat_id = self
+            .active_chat_id
+            .clone()
+            .ok_or_else(|| CoreError::ChatNotFound("no active chat selected".into()))?;
+        let ts = self.now_ms();
+        let mut msg = self.service.send_message(
+            &chat_id,
+            &self.self_contact.id,
+            &self.self_contact.name,
+            body,
+            ts,
+        )?;
+        msg.reply_to = self.reply_target.clone();
+        if let Some(chat) = self.store.get_chat(&chat_id)?
+            && let Some(secs) = chat.disappearing_timer_secs
+        {
+            msg.expires_at_ms = Some(ts.saturating_add(secs as i64 * 1000));
+        }
+        self.store.insert_message(&msg, false)?;
+        self.reply_target = None;
+        Ok(msg)
+    }
+
     /// Sends the pending picture (using composer text as caption if any) or
     /// sends the current text message in the active chat.
     pub fn send_current_composer(&mut self) -> CoreResult<Option<Message>> {
@@ -461,15 +629,22 @@ impl AppController {
             return Ok(None);
         };
 
-        let msg = self.service.send_message(
+        let mut msg = self.service.send_message(
             &chat_id,
             &self.self_contact.id,
             &self.self_contact.name,
             body,
             ts,
         )?;
+        msg.reply_to = self.reply_target.clone();
+        if let Some(chat) = self.store.get_chat(&chat_id)?
+            && let Some(secs) = chat.disappearing_timer_secs
+        {
+            msg.expires_at_ms = Some(ts.saturating_add(secs as i64 * 1000));
+        }
         self.store.insert_message(&msg, false)?;
         self.composer_text.clear();
+        self.reply_target = None;
         self.status_banner = None;
         self.active_picker = ActivePicker::None;
         Ok(Some(msg))
@@ -483,14 +658,21 @@ impl AppController {
 
         let sticker_ref = self.stickers.find_sticker(pack_id, sticker_id)?.to_ref();
         let ts = self.now_ms();
-        let msg = self.service.send_message(
+        let mut msg = self.service.send_message(
             &chat_id,
             &self.self_contact.id,
             &self.self_contact.name,
             MessageBody::Sticker(sticker_ref),
             ts,
         )?;
+        msg.reply_to = self.reply_target.clone();
+        if let Some(chat) = self.store.get_chat(&chat_id)?
+            && let Some(secs) = chat.disappearing_timer_secs
+        {
+            msg.expires_at_ms = Some(ts.saturating_add(secs as i64 * 1000));
+        }
         self.store.insert_message(&msg, false)?;
+        self.reply_target = None;
         self.active_picker = ActivePicker::None;
         Ok(msg)
     }
@@ -524,6 +706,18 @@ impl AppController {
             IncomingEvent::MessageReceived(msg) => {
                 let is_active = self.active_chat_id.as_deref() == Some(msg.chat_id.as_str());
                 self.store.insert_message(&msg, !is_active)?;
+            }
+            IncomingEvent::TypingIndicator {
+                chat_id,
+                sender_name,
+                is_typing,
+            } => {
+                let peers = self.typing_peers.entry(chat_id).or_default();
+                if is_typing && !peers.contains(&sender_name) {
+                    peers.push(sender_name);
+                } else if !is_typing {
+                    peers.retain(|name| name != &sender_name);
+                }
             }
             IncomingEvent::ReactionReceived {
                 message_id,
@@ -610,10 +804,19 @@ impl AppController {
         self.store.delete_sync_meta(META_LINK_STATE)
     }
 
+    pub fn background_sync_tick(&mut self) -> CoreResult<(SyncReport, Vec<NotificationEvent>)> {
+        let report = self.sync_now()?;
+        let now = Utc::now().timestamp_millis();
+        self.purge_expired_messages(now)?;
+        let notifications = std::mem::take(&mut self.pending_notifications);
+        Ok((report, notifications))
+    }
+
     /// Runs a synchronization pass against the backing service, applying
     /// contacts, chats, messages, reactions, and receipts to local storage.
     pub fn sync_now(&mut self) -> CoreResult<SyncReport> {
         self.sync_status = SyncStatus::Syncing;
+        self.pending_notifications.clear();
         match self.run_sync() {
             Ok(report) => {
                 self.sync_status = SyncStatus::Synced {
@@ -681,8 +884,35 @@ impl AppController {
             IncomingEvent::MessageReceived(msg) => {
                 if self.store.get_message(&msg.id)?.is_none() {
                     let is_active = self.active_chat_id.as_deref() == Some(msg.chat_id.as_str());
+                    let mut msg = msg;
+                    if let Some(chat) = self.store.get_chat(&msg.chat_id)? {
+                        if let Some(secs) = chat.disappearing_timer_secs {
+                            msg.expires_at_ms =
+                                Some(msg.timestamp_ms.saturating_add(secs as i64 * 1000));
+                        }
+                        if !chat.muted {
+                            self.pending_notifications.push(NotificationEvent {
+                                chat_id: chat.id.clone(),
+                                chat_title: chat.title.clone(),
+                                sender_name: msg.sender_name.clone(),
+                                preview: msg.body.preview_text(),
+                            });
+                        }
+                    }
                     self.store.insert_message(&msg, !is_active)?;
                     report.messages_synced += 1;
+                }
+            }
+            IncomingEvent::TypingIndicator {
+                chat_id,
+                sender_name,
+                is_typing,
+            } => {
+                let peers = self.typing_peers.entry(chat_id).or_default();
+                if is_typing && !peers.contains(&sender_name) {
+                    peers.push(sender_name);
+                } else if !is_typing {
+                    peers.retain(|name| name != &sender_name);
                 }
             }
             IncomingEvent::ReactionReceived {

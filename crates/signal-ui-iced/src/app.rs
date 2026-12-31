@@ -702,6 +702,12 @@ impl SignalIcedApp {
                 .style(move |_| surface_container(p.surface_2, Some(accent), 14.0))
                 .into()
             }
+            MessageBody::File(file) => text(format!("Attachment: {}", file.filename))
+                .size(14)
+                .into(),
+            MessageBody::VoiceNote(voice) => text(format!("Voice note ({}s)", voice.duration_secs))
+                .size(14)
+                .into(),
         };
 
         let mut bubble_col = Column::new().spacing(4);

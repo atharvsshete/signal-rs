@@ -26,6 +26,15 @@ pub struct Chat {
     pub avatar_hex: String,
     pub pinned: bool,
     pub muted: bool,
+    #[serde(default)]
+    pub disappearing_timer_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyQuote {
+    pub message_id: String,
+    pub sender_name: String,
+    pub preview_text: String,
 }
 
 impl Chat {
@@ -96,6 +105,23 @@ pub struct PictureAttachment {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileAttachment {
+    pub hash: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceNoteAttachment {
+    pub hash: String,
+    pub filename: String,
+    pub duration_secs: u32,
+    pub size_bytes: u64,
+    pub waveform: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StickerRef {
     pub pack_id: String,
     pub sticker_id: String,
@@ -110,6 +136,8 @@ pub enum MessageBody {
     Text(String),
     Picture(PictureAttachment),
     Sticker(StickerRef),
+    File(FileAttachment),
+    VoiceNote(VoiceNoteAttachment),
 }
 
 impl MessageBody {
@@ -121,6 +149,8 @@ impl MessageBody {
                 _ => format!("📷 Photo ({}×{})", pic.width, pic.height),
             },
             Self::Sticker(sticker) => format!("{} Sticker: {}", sticker.emoji, sticker.label),
+            Self::File(file) => format!("📎 {}", file.filename),
+            Self::VoiceNote(voice) => format!("🎤 Voice note ({}s)", voice.duration_secs),
         }
     }
 
@@ -136,6 +166,11 @@ impl MessageBody {
             Self::Sticker(sticker) => {
                 format!("{} {} sticker", sticker.label, sticker.emoji)
             }
+            Self::File(file) => format!("{} {} {}", file.filename, file.mime_type, file.size_bytes),
+            Self::VoiceNote(voice) => format!(
+                "{} voice note {} seconds",
+                voice.filename, voice.duration_secs
+            ),
         }
     }
 
@@ -144,6 +179,8 @@ impl MessageBody {
             Self::Text(_) => "text",
             Self::Picture(_) => "picture",
             Self::Sticker(_) => "sticker",
+            Self::File(_) => "file",
+            Self::VoiceNote(_) => "voice_note",
         }
     }
 }
@@ -208,6 +245,14 @@ pub struct Message {
     pub reactions: Vec<Reaction>,
     pub status: DeliveryStatus,
     pub is_outgoing: bool,
+    #[serde(default)]
+    pub reply_to: Option<ReplyQuote>,
+    #[serde(default)]
+    pub edited_at_ms: Option<i64>,
+    #[serde(default)]
+    pub deleted: bool,
+    #[serde(default)]
+    pub expires_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

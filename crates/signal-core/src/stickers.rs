@@ -137,6 +137,19 @@ impl StickerRegistry {
         &self.packs
     }
 
+    pub fn import_pack_from_json(&mut self, json: &str) -> CoreResult<StickerPack> {
+        let mut pack: StickerPack = serde_json::from_str(json)?;
+        if pack.id.trim().is_empty() {
+            return Err(CoreError::Service("sticker pack id cannot be empty".into()));
+        }
+        pack.is_builtin = false;
+        for sticker in &mut pack.stickers {
+            sticker.pack_id = pack.id.clone();
+        }
+        self.install_pack(pack.clone());
+        Ok(pack)
+    }
+
     pub fn get_pack(&self, pack_id: &str) -> Option<&StickerPack> {
         self.packs.iter().find(|p| p.id == pack_id)
     }

@@ -886,6 +886,20 @@ impl SignalGpuiApp {
                         ),
                 );
             }
+            MessageBody::File(file) => {
+                bubble = bubble.child(
+                    div()
+                        .text_sm()
+                        .child(format!("Attachment: {}", file.filename)),
+                );
+            }
+            MessageBody::VoiceNote(voice) => {
+                bubble = bubble.child(
+                    div()
+                        .text_sm()
+                        .child(format!("Voice note ({}s)", voice.duration_secs)),
+                );
+            }
         }
 
         let timestamp = DateTime::<Utc>::from_timestamp_millis(msg.timestamp_ms)

@@ -9,19 +9,20 @@ pub mod storage;
 pub mod sync;
 pub mod theme;
 
-pub use controller::{ActivePicker, AppController};
+pub use controller::{ActivePicker, AppController, NotificationEvent};
 pub use emoji::{EmojiCatalog, EmojiCategory, EmojiEntry, QUICK_REACTIONS};
 pub use error::{CoreError, CoreResult};
 pub use media::{MediaLimits, MediaStore, generate_sample_png, validate_image_bytes};
 pub use models::{
-    Chat, ChatKind, Contact, DeliveryStatus, ImageFormat, Message, MessageBody, PictureAttachment,
-    Reaction, SearchHit, StickerRef,
+    Chat, ChatKind, Contact, DeliveryStatus, FileAttachment, ImageFormat, Message, MessageBody,
+    PictureAttachment, Reaction, ReplyQuote, SearchHit, StickerRef, VoiceNoteAttachment,
 };
 pub use service::{
-    IncomingEvent, LocalSignalService, PresageConfig, PresageServiceHook, SignalService,
+    AttachmentCdnMetadata, IncomingEvent, LocalSignalService, PresageConfig, PresageServiceHook,
+    SignalService,
 };
 pub use stickers::{Sticker, StickerPack, StickerRegistry};
-pub use storage::{AppPaths, LocalStore};
+pub use storage::{AppPaths, LocalStore, load_or_create_db_key};
 pub use sync::{
     LinkState, SyncDelta, SyncReport, SyncStatus, provisioning_uri, render_qr_ascii,
     start_link_state,

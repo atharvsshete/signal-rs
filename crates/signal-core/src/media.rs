@@ -6,7 +6,7 @@ use image::{ImageFormat as RawImageFormat, ImageReader, Rgb as ImgRgb, RgbImage}
 use sha2::{Digest, Sha256};
 
 use crate::error::{CoreError, CoreResult};
-use crate::models::{ImageFormat, PictureAttachment};
+use crate::models::{FileAttachment, ImageFormat, PictureAttachment};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MediaLimits {
@@ -165,6 +165,30 @@ impl MediaStore {
             return Err(CoreError::MediaNotFound(hash.to_string()));
         }
         Ok(fs::read(path)?)
+    }
+
+    pub fn store_generic_file(
+        &self,
+        bytes: &[u8],
+        filename: impl Into<String>,
+        mime_type: impl Into<String>,
+    ) -> CoreResult<FileAttachment> {
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        let hash = hex_lower(&hasher.finalize());
+        let shard = if hash.len() >= 2 { &hash[0..2] } else { "00" };
+        let dir = self.root.join(shard);
+        fs::create_dir_all(&dir)?;
+        let dest = dir.join(&hash);
+        if !dest.exists() {
+            fs::write(&dest, bytes)?;
+        }
+        Ok(FileAttachment {
+            hash,
+            filename: filename.into(),
+            mime_type: mime_type.into(),
+            size_bytes: bytes.len() as u64,
+        })
     }
 }
 
