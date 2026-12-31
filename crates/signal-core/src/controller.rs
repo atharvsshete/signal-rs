@@ -637,6 +637,26 @@ impl AppController {
     }
 
     /// Returns whether a chat is currently marked as a message request.
+    pub fn set_chat_avatar_path(&mut self, chat_id: &str, path: &str) -> CoreResult<()> {
+        let key = format!("avatar:{chat_id}");
+        self.store.set_sync_meta(&key, path)
+    }
+
+    pub fn chat_avatar_path(&self, chat_id: &str) -> CoreResult<Option<String>> {
+        let key = format!("avatar:{chat_id}");
+        self.store.get_sync_meta(&key)
+    }
+
+    pub fn archive_demo_chats_when_linked(&mut self) -> CoreResult<()> {
+        for demo_id in ["chat-alice", "chat-bob", "chat-rust-devs"] {
+            if self.store.get_chat(demo_id)?.is_some() {
+                self.store.set_chat_archived(demo_id, true)?;
+                self.store.set_chat_pinned(demo_id, false)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn is_message_request(&self, chat_id: &str) -> CoreResult<bool> {
         if self.store.get_chat(chat_id)?.is_none() {
             return Err(CoreError::ChatNotFound(chat_id.to_string()));
@@ -1552,6 +1572,26 @@ impl AppController {
             }
             self.store.upsert_chat(&chat)?;
             report.chats_synced += 1;
+        }
+
+        for (chat_id, avatar_path) in &delta.avatar_paths {
+            self.set_chat_avatar_path(chat_id, avatar_path)?;
+        }
+
+        let has_live_signal_chats = delta
+            .chats
+            .iter()
+            .any(|c| c.id.starts_with("sig-dm:") || c.id.starts_with("sig-grp:"));
+        if has_live_signal_chats {
+            let _ = self.archive_demo_chats_when_linked();
+            if self
+                .active_chat_id
+                .as_deref()
+                .is_some_and(|id| matches!(id, "chat-alice" | "chat-bob" | "chat-rust-devs"))
+                && let Some(first_real) = delta.chats.first()
+            {
+                self.active_chat_id = Some(first_real.id.clone());
+            }
         }
 
         for event in delta.events {

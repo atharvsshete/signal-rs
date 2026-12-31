@@ -7,9 +7,10 @@ use futures::{StreamExt, channel::oneshot, future, pin_mut};
 use presage::Manager;
 use presage::libsignal_service::configuration::SignalServers;
 use presage::libsignal_service::content::{
-    AttachmentPointer, AttachmentPointerFlags, Content, ContentBody, DataMessage, Reaction,
-    SyncMessage,
+    AttachmentPointer, AttachmentPointerFlags, Content, ContentBody, DataMessage, GroupContextV2,
+    Reaction, SyncMessage,
 };
+use presage::libsignal_service::prelude::ProfileKey;
 use presage::libsignal_service::proto::sync_message::Content as SyncContent;
 use presage::libsignal_service::protocol::ServiceId;
 use presage::libsignal_service::sender::AttachmentSpec;
@@ -388,8 +389,13 @@ async fn worker_loop(
                                         &event_tx,
                                     )
                                     .await;
-                                    if let Some(delta) =
-                                        export_contacts_and_groups(&mgr, &aci, &mut cursor).await
+                                    if let Some(delta) = export_contacts_and_groups(
+                                        &mut mgr,
+                                        &aci,
+                                        media_dir.as_deref(),
+                                        &mut cursor,
+                                    )
+                                    .await
                                     {
                                         let _ = event_tx.send(PresageEvent::Delta(delta));
                                     }
@@ -469,8 +475,13 @@ async fn worker_loop(
                                     &event_tx,
                                 )
                                 .await;
-                                if let Some(delta) =
-                                    export_contacts_and_groups(&mgr, &aci, &mut cursor).await
+                                if let Some(delta) = export_contacts_and_groups(
+                                    &mut mgr,
+                                    &aci,
+                                    media_dir.as_deref(),
+                                    &mut cursor,
+                                )
+                                .await
                                 {
                                     let _ = event_tx.send(PresageEvent::Delta(delta));
                                 }
@@ -495,8 +506,13 @@ async fn worker_loop(
                                 &event_tx,
                             )
                             .await;
-                            if let Some(delta) =
-                                export_contacts_and_groups(mgr, &aci, &mut cursor).await
+                            if let Some(delta) = export_contacts_and_groups(
+                                mgr,
+                                &aci,
+                                media_dir.as_deref(),
+                                &mut cursor,
+                            )
+                            .await
                             {
                                 let _ = event_tx.send(PresageEvent::Delta(delta));
                             }
@@ -626,8 +642,9 @@ async fn worker_loop(
 }
 
 async fn export_contacts_and_groups(
-    manager: &Manager<SqliteStore, Registered>,
+    manager: &mut Manager<SqliteStore, Registered>,
     self_aci: &str,
+    media_dir: Option<&Path>,
     cursor: &mut u64,
 ) -> Option<SyncDelta> {
     let mut delta = SyncDelta {
@@ -635,73 +652,125 @@ async fn export_contacts_and_groups(
         ..Default::default()
     };
     let mut threads: Vec<Thread> = Vec::new();
-
-    if let Ok(contacts_iter) = manager.store().contacts().await {
-        for contact in contacts_iter.flatten() {
-            let service_id = ServiceId::Aci(contact.uuid.into());
-            let sid = service_id.service_id_string();
-            threads.push(Thread::Contact(service_id));
-            let display_name = if !contact.name.trim().is_empty() {
-                contact.name.clone()
-            } else if let Some(phone) = &contact.phone_number {
-                phone.to_string()
-            } else {
-                sid.clone()
-            };
-            let contact_id = format!("sig-user:{sid}");
-            delta.contacts.push(Contact {
-                id: contact_id.clone(),
-                name: display_name.clone(),
-                phone_number: contact.phone_number.map(|p| p.to_string()),
-                avatar_hex: "#2C6BED".into(),
-                is_self: false,
-                blocked: false,
-            });
-            delta.chats.push(Chat {
-                id: chat_id_for_contact(&sid),
-                title: display_name,
-                kind: ChatKind::Direct {
-                    peer_id: contact_id,
-                },
-                unread_count: 0,
-                last_message_preview: None,
-                last_message_at: Some(Utc::now().timestamp_millis()),
-                avatar_hex: "#2C6BED".into(),
-                pinned: false,
-                muted: false,
-                archived: false,
-                disappearing_timer_secs: None,
-            });
-        }
+    let avatars_dir = media_dir.map(|d| d.join("avatars"));
+    if let Some(ref dir) = avatars_dir {
+        let _ = std::fs::create_dir_all(dir);
     }
 
-    if let Ok(groups_iter) = manager.store().groups().await {
-        for (master_key, group) in groups_iter.flatten() {
-            threads.push(Thread::Group(master_key));
-            let title = if group.title.trim().is_empty() {
-                "Signal Group".into()
-            } else {
-                group.title.clone()
-            };
-            let member_ids: Vec<String> = group
-                .members
-                .iter()
-                .map(|m| format!("sig-user:{}", ServiceId::Aci(m.aci).service_id_string()))
-                .collect();
-            delta.chats.push(Chat {
-                id: chat_id_for_group(&master_key),
-                title,
-                kind: ChatKind::Group { member_ids },
-                unread_count: 0,
-                last_message_preview: None,
-                last_message_at: Some(Utc::now().timestamp_millis()),
-                avatar_hex: "#5856D6".into(),
-                pinned: false,
-                muted: false,
-                archived: false,
-                disappearing_timer_secs: None,
-            });
+    let contacts: Vec<_> = match manager.store().contacts().await {
+        Ok(iter) => iter.flatten().collect(),
+        Err(_) => Vec::new(),
+    };
+    for contact in contacts {
+        let service_id = ServiceId::Aci(contact.uuid.into());
+        let sid = service_id.service_id_string();
+        threads.push(Thread::Contact(service_id));
+        let display_name = if !contact.name.trim().is_empty() {
+            contact.name.clone()
+        } else if let Some(phone) = &contact.phone_number {
+            phone.to_string()
+        } else {
+            sid.clone()
+        };
+        let contact_id = format!("sig-user:{sid}");
+        let chat_id = chat_id_for_contact(&sid);
+
+        if let Some(ref dir) = avatars_dir {
+            let avatar_file = dir.join(format!("dm-{sid}.img"));
+            if !avatar_file.is_file()
+                && let Ok(key_bytes) = <[u8; 32]>::try_from(contact.profile_key.as_slice())
+                && let Ok(Some(bytes)) = manager
+                    .retrieve_profile_avatar_by_uuid(contact.uuid, ProfileKey::create(key_bytes))
+                    .await
+                && !bytes.is_empty()
+            {
+                let _ = std::fs::write(&avatar_file, bytes);
+            }
+            if avatar_file.is_file() {
+                delta
+                    .avatar_paths
+                    .push((chat_id.clone(), avatar_file.to_string_lossy().into_owned()));
+            }
         }
+
+        delta.contacts.push(Contact {
+            id: contact_id.clone(),
+            name: display_name.clone(),
+            phone_number: contact.phone_number.map(|p| p.to_string()),
+            avatar_hex: "#2C6BED".into(),
+            is_self: false,
+            blocked: false,
+        });
+        delta.chats.push(Chat {
+            id: chat_id,
+            title: display_name,
+            kind: ChatKind::Direct {
+                peer_id: contact_id,
+            },
+            unread_count: 0,
+            last_message_preview: None,
+            last_message_at: Some(Utc::now().timestamp_millis()),
+            avatar_hex: "#2C6BED".into(),
+            pinned: false,
+            muted: false,
+            archived: false,
+            disappearing_timer_secs: None,
+        });
+    }
+
+    let groups: Vec<_> = match manager.store().groups().await {
+        Ok(iter) => iter.flatten().collect(),
+        Err(_) => Vec::new(),
+    };
+    for (master_key, group) in groups {
+        threads.push(Thread::Group(master_key));
+        let title = if group.title.trim().is_empty() {
+            "Signal Group".into()
+        } else {
+            group.title.clone()
+        };
+        let chat_id = chat_id_for_group(&master_key);
+
+        if let Some(ref dir) = avatars_dir {
+            let avatar_file = dir.join(format!("grp-{}.img", hex::encode(master_key)));
+            if !avatar_file.is_file()
+                && !group.avatar.is_empty()
+                && let Ok(Some(bytes)) = manager
+                    .retrieve_group_avatar(GroupContextV2 {
+                        master_key: Some(master_key.to_vec()),
+                        revision: Some(group.revision),
+                        ..Default::default()
+                    })
+                    .await
+                && !bytes.is_empty()
+            {
+                let _ = std::fs::write(&avatar_file, bytes);
+            }
+            if avatar_file.is_file() {
+                delta
+                    .avatar_paths
+                    .push((chat_id.clone(), avatar_file.to_string_lossy().into_owned()));
+            }
+        }
+
+        let member_ids: Vec<String> = group
+            .members
+            .iter()
+            .map(|m| format!("sig-user:{}", ServiceId::Aci(m.aci).service_id_string()))
+            .collect();
+        delta.chats.push(Chat {
+            id: chat_id,
+            title,
+            kind: ChatKind::Group { member_ids },
+            unread_count: 0,
+            last_message_preview: None,
+            last_message_at: Some(Utc::now().timestamp_millis()),
+            avatar_hex: "#5856D6".into(),
+            pinned: false,
+            muted: false,
+            archived: false,
+            disappearing_timer_secs: None,
+        });
     }
 
     for thread in threads {

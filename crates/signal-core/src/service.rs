@@ -69,6 +69,7 @@ pub trait SignalService: Send {
             chats: Vec::new(),
             events: self.drain_incoming(),
             next_cursor: since_cursor,
+            avatar_paths: Vec::new(),
         })
     }
 }

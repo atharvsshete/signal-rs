@@ -71,6 +71,8 @@ pub struct SyncDelta {
     pub chats: Vec<Chat>,
     pub events: Vec<IncomingEvent>,
     pub next_cursor: u64,
+    #[serde(default)]
+    pub avatar_paths: Vec<(String, String)>,
 }
 
 /// Builds a Signal-style device linking provisioning URI.

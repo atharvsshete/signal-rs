@@ -3562,20 +3562,38 @@ impl SignalGpuiApp {
                 this.select_chat(&chat_id);
                 cx.notify();
             }))
-            .child(
-                div()
+            .child({
+                let avatar_file = self
+                    .controller
+                    .chat_avatar_path(&chat.id)
+                    .ok()
+                    .flatten()
+                    .map(std::path::PathBuf::from)
+                    .filter(|p| p.is_file());
+                let mut av = div()
                     .size(px(48.0))
                     .flex_shrink_0()
                     .rounded_full()
+                    .overflow_hidden()
                     .bg(avatar_color)
                     .flex()
                     .items_center()
                     .justify_center()
                     .text_size(px(15.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.text_on_accent)
-                    .child(chat.initials()),
-            )
+                    .text_color(theme.text_on_accent);
+                if let Some(path) = avatar_file {
+                    av = av.child(
+                        img(path)
+                            .size_full()
+                            .object_fit(gpui::ObjectFit::Cover)
+                            .rounded_full(),
+                    );
+                } else {
+                    av = av.child(chat.initials());
+                }
+                av
+            })
             .child(
                 div()
                     .flex_1()
@@ -5582,19 +5600,37 @@ impl Render for SignalGpuiApp {
                         .flex()
                         .items_center()
                         .gap_3()
-                        .child(
-                            div()
+                        .child({
+                            let avatar_file = self
+                                .controller
+                                .chat_avatar_path(&chat.id)
+                                .ok()
+                                .flatten()
+                                .map(std::path::PathBuf::from)
+                                .filter(|p| p.is_file());
+                            let mut av = div()
                                 .size(px(32.0))
                                 .rounded_full()
+                                .overflow_hidden()
                                 .bg(avatar_color)
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.text_on_accent)
-                                .child(chat.initials()),
-                        )
+                                .text_color(theme.text_on_accent);
+                            if let Some(path) = avatar_file {
+                                av = av.child(
+                                    img(path)
+                                        .size_full()
+                                        .object_fit(gpui::ObjectFit::Cover)
+                                        .rounded_full(),
+                                );
+                            } else {
+                                av = av.child(chat.initials());
+                            }
+                            av
+                        })
                         .child(
                             div()
                                 .flex()
@@ -5768,19 +5804,37 @@ impl Render for SignalGpuiApp {
                     .flex_col()
                     .items_center()
                     .gap_2()
-                    .child(
-                        div()
+                    .child({
+                        let avatar_file = self
+                            .controller
+                            .chat_avatar_path(&chat.id)
+                            .ok()
+                            .flatten()
+                            .map(std::path::PathBuf::from)
+                            .filter(|p| p.is_file());
+                        let mut av = div()
                             .size(px(72.0))
                             .rounded_full()
+                            .overflow_hidden()
                             .bg(hero_bg)
                             .flex()
                             .items_center()
                             .justify_center()
                             .text_size(px(24.0))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(theme.text_on_accent)
-                            .child(chat.initials()),
-                    )
+                            .text_color(theme.text_on_accent);
+                        if let Some(path) = avatar_file {
+                            av = av.child(
+                                img(path)
+                                    .size_full()
+                                    .object_fit(gpui::ObjectFit::Cover)
+                                    .rounded_full(),
+                            );
+                        } else {
+                            av = av.child(chat.initials());
+                        }
+                        av
+                    })
                     .child(
                         div()
                             .text_size(px(18.0))
