@@ -15,7 +15,8 @@ pub use error::{CoreError, CoreResult};
 pub use media::{MediaLimits, MediaStore, generate_sample_png, validate_image_bytes};
 pub use models::{
     Chat, ChatKind, Contact, DeliveryStatus, FileAttachment, ImageFormat, Message, MessageBody,
-    PictureAttachment, Reaction, ReplyQuote, SearchHit, StickerRef, VoiceNoteAttachment,
+    PictureAttachment, Reaction, ReplyQuote, SafetyNumber, SearchHit, StickerRef,
+    VoiceNoteAttachment,
 };
 pub use service::{
     AttachmentCdnMetadata, IncomingEvent, LocalSignalService, PresageConfig, PresageServiceHook,
@@ -27,4 +28,4 @@ pub use sync::{
     LinkState, SyncDelta, SyncReport, SyncStatus, provisioning_uri, render_qr_ascii,
     start_link_state,
 };
-pub use theme::{AmoledPalette, ContrastReport, Rgb};
+pub use theme::{AmoledPalette, ChatColorPreset, ContrastReport, Rgb};

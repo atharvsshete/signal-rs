@@ -62,6 +62,68 @@ impl Rgb {
     }
 }
 
+/// Per-chat Signal bubble accent presets. Every preset keeps WCAG AA contrast
+/// (>= 4.5:1) against white (`#FFFFFF`) message text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ChatColorPreset {
+    SignalBlue,
+    Ultramarine,
+    Plum,
+    Crimson,
+    Forest,
+    Teal,
+    Slate,
+}
+
+impl ChatColorPreset {
+    pub const ALL: [Self; 7] = [
+        Self::SignalBlue,
+        Self::Ultramarine,
+        Self::Plum,
+        Self::Crimson,
+        Self::Forest,
+        Self::Teal,
+        Self::Slate,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SignalBlue => "Signal Blue",
+            Self::Ultramarine => "Ultramarine",
+            Self::Plum => "Plum",
+            Self::Crimson => "Crimson",
+            Self::Forest => "Forest",
+            Self::Teal => "Teal",
+            Self::Slate => "Slate",
+        }
+    }
+
+    pub const fn hex(self) -> &'static str {
+        match self {
+            Self::SignalBlue => "#2C6BED",
+            Self::Ultramarine => "#3B5BDB",
+            Self::Plum => "#7C3AED",
+            Self::Crimson => "#C92A2A",
+            // Slightly darkened from #2B8A3E to reach WCAG AA 4.5:1 on white.
+            Self::Forest => "#2B873E",
+            Self::Teal => "#0B7285",
+            Self::Slate => "#495057",
+        }
+    }
+
+    pub const fn rgb(self) -> Rgb {
+        match self {
+            Self::SignalBlue => Rgb::new(0x2C, 0x6B, 0xED),
+            Self::Ultramarine => Rgb::new(0x3B, 0x5B, 0xDB),
+            Self::Plum => Rgb::new(0x7C, 0x3A, 0xED),
+            Self::Crimson => Rgb::new(0xC9, 0x2A, 0x2A),
+            Self::Forest => Rgb::new(0x2B, 0x87, 0x3E),
+            Self::Teal => Rgb::new(0x0B, 0x72, 0x85),
+            Self::Slate => Rgb::new(0x49, 0x50, 0x57),
+        }
+    }
+}
+
 /// Pure AMOLED-first theme palette for `signal-rs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AmoledPalette {

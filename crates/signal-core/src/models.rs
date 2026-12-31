@@ -255,6 +255,32 @@ pub struct Message {
     pub expires_at_ms: Option<i64>,
 }
 
+/// Signal Desktop-style safety number for verifying a chat peer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SafetyNumber {
+    /// 60 decimal digits.
+    pub digits: String,
+    /// 12 groups of 5 digits, matching Signal's safety number grid.
+    pub groups: Vec<String>,
+    /// Whether the user has marked this chat as verified.
+    pub verified: bool,
+}
+
+impl SafetyNumber {
+    pub fn from_digits(digits: String, verified: bool) -> Self {
+        let groups = digits
+            .as_bytes()
+            .chunks(5)
+            .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
+            .collect();
+        Self {
+            digits,
+            groups,
+            verified,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchHit {
     pub message_id: String,

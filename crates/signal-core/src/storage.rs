@@ -395,6 +395,28 @@ impl LocalStore {
         Ok(chats)
     }
 
+    pub fn set_chat_pinned(&self, chat_id: &str, pinned: bool) -> CoreResult<()> {
+        let changed = self.conn.execute(
+            "UPDATE chats SET pinned = ?1 WHERE id = ?2",
+            params![i32::from(pinned), chat_id],
+        )?;
+        if changed == 0 {
+            return Err(CoreError::ChatNotFound(chat_id.to_string()));
+        }
+        Ok(())
+    }
+
+    pub fn set_chat_muted(&self, chat_id: &str, muted: bool) -> CoreResult<()> {
+        let changed = self.conn.execute(
+            "UPDATE chats SET muted = ?1 WHERE id = ?2",
+            params![i32::from(muted), chat_id],
+        )?;
+        if changed == 0 {
+            return Err(CoreError::ChatNotFound(chat_id.to_string()));
+        }
+        Ok(())
+    }
+
     pub fn mark_chat_read(&self, chat_id: &str) -> CoreResult<()> {
         let changed = self.conn.execute(
             "UPDATE chats SET unread_count = 0 WHERE id = ?1",

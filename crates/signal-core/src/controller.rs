@@ -3,19 +3,21 @@ use std::fs;
 use std::path::Path;
 
 use chrono::Utc;
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use crate::emoji::{EmojiCatalog, EmojiCategory};
 use crate::error::{CoreError, CoreResult};
 use crate::media::{MediaStore, generate_sample_png};
 use crate::models::{
     Chat, ChatKind, Contact, DeliveryStatus, Message, MessageBody, PictureAttachment, Reaction,
-    ReplyQuote, SearchHit, VoiceNoteAttachment,
+    ReplyQuote, SafetyNumber, SearchHit, VoiceNoteAttachment,
 };
 use crate::service::{IncomingEvent, LocalSignalService, SignalService};
 use crate::stickers::{StickerPack, StickerRegistry};
 use crate::storage::LocalStore;
 use crate::sync::{LinkState, SyncReport, SyncStatus, start_link_state};
-use crate::theme::AmoledPalette;
+use crate::theme::{AmoledPalette, ChatColorPreset, Rgb};
 
 const META_LINK_STATE: &str = "link_state";
 const META_SYNC_STATUS: &str = "sync_status";
@@ -440,6 +442,174 @@ impl AppController {
             self.active_chat_id = Some(chat.id);
         }
         Ok(())
+    }
+
+    /// Creates a persisted 1:1 chat (plus its peer contact) and selects it.
+    pub fn create_direct_chat(
+        &mut self,
+        contact_name: impl Into<String>,
+        phone: Option<String>,
+    ) -> CoreResult<Chat> {
+        let name = contact_name.into();
+        let contact = Contact {
+            id: format!("contact-{}", Uuid::new_v4().simple()),
+            name: name.clone(),
+            phone_number: phone,
+            avatar_hex: ChatColorPreset::SignalBlue.hex().to_string(),
+            is_self: false,
+        };
+        self.store.upsert_contact(&contact)?;
+        let chat = Chat {
+            id: format!("chat-{}", Uuid::new_v4().simple()),
+            title: name,
+            kind: ChatKind::Direct {
+                peer_id: contact.id.clone(),
+            },
+            unread_count: 0,
+            last_message_preview: None,
+            last_message_at: None,
+            avatar_hex: contact.avatar_hex.clone(),
+            pinned: false,
+            muted: false,
+            disappearing_timer_secs: None,
+        };
+        self.store.upsert_chat(&chat)?;
+        self.active_chat_id = Some(chat.id.clone());
+        self.active_picker = ActivePicker::None;
+        Ok(chat)
+    }
+
+    /// Creates a persisted group chat with fresh contacts for each member name
+    /// (plus self) and selects it.
+    pub fn create_group_chat(
+        &mut self,
+        title: impl Into<String>,
+        member_names: Vec<String>,
+    ) -> CoreResult<Chat> {
+        let mut member_ids = vec![self.self_contact.id.clone()];
+        for name in member_names {
+            let contact = Contact {
+                id: format!("contact-{}", Uuid::new_v4().simple()),
+                name,
+                phone_number: None,
+                avatar_hex: ChatColorPreset::Plum.hex().to_string(),
+                is_self: false,
+            };
+            self.store.upsert_contact(&contact)?;
+            member_ids.push(contact.id);
+        }
+        let chat = Chat {
+            id: format!("group-{}", Uuid::new_v4().simple()),
+            title: title.into(),
+            kind: ChatKind::Group { member_ids },
+            unread_count: 0,
+            last_message_preview: None,
+            last_message_at: None,
+            avatar_hex: "#EA580C".into(),
+            pinned: false,
+            muted: false,
+            disappearing_timer_secs: None,
+        };
+        self.store.upsert_chat(&chat)?;
+        self.active_chat_id = Some(chat.id.clone());
+        self.active_picker = ActivePicker::None;
+        Ok(chat)
+    }
+
+    /// Toggles a chat's pinned flag, returning the new state.
+    pub fn toggle_pin_chat(&mut self, chat_id: &str) -> CoreResult<bool> {
+        let chat = self
+            .store
+            .get_chat(chat_id)?
+            .ok_or_else(|| CoreError::ChatNotFound(chat_id.to_string()))?;
+        let pinned = !chat.pinned;
+        self.store.set_chat_pinned(chat_id, pinned)?;
+        Ok(pinned)
+    }
+
+    /// Toggles a chat's muted flag, returning the new state.
+    pub fn toggle_mute_chat(&mut self, chat_id: &str) -> CoreResult<bool> {
+        let chat = self
+            .store
+            .get_chat(chat_id)?
+            .ok_or_else(|| CoreError::ChatNotFound(chat_id.to_string()))?;
+        let muted = !chat.muted;
+        self.store.set_chat_muted(chat_id, muted)?;
+        Ok(muted)
+    }
+
+    /// Returns the deterministic 60-digit safety number for a chat, including
+    /// its persisted verified state.
+    pub fn safety_number_for_chat(&self, chat_id: &str) -> CoreResult<SafetyNumber> {
+        if self.store.get_chat(chat_id)?.is_none() {
+            return Err(CoreError::ChatNotFound(chat_id.to_string()));
+        }
+        let self_id = self.self_contact.id.as_str();
+        let (first, second) = if self_id <= chat_id {
+            (self_id, chat_id)
+        } else {
+            (chat_id, self_id)
+        };
+
+        let mut hasher = Sha256::new();
+        hasher.update(first.as_bytes());
+        hasher.update(b":");
+        hasher.update(second.as_bytes());
+        let mut block = hasher.finalize().to_vec();
+
+        let mut digits = String::with_capacity(60);
+        while digits.len() < 60 {
+            for byte in &block {
+                if digits.len() == 60 {
+                    break;
+                }
+                digits.push(char::from(b'0' + (byte % 10)));
+            }
+            block = Sha256::digest(&block).to_vec();
+        }
+
+        let verified = self
+            .store
+            .get_sync_meta(&format!("verified:{chat_id}"))?
+            .as_deref()
+            == Some("true");
+        Ok(SafetyNumber::from_digits(digits, verified))
+    }
+
+    /// Persists a chat's safety-number verification state and returns the
+    /// updated safety number.
+    pub fn set_chat_verified(&mut self, chat_id: &str, verified: bool) -> CoreResult<SafetyNumber> {
+        if self.store.get_chat(chat_id)?.is_none() {
+            return Err(CoreError::ChatNotFound(chat_id.to_string()));
+        }
+        self.store.set_sync_meta(
+            &format!("verified:{chat_id}"),
+            if verified { "true" } else { "false" },
+        )?;
+        self.safety_number_for_chat(chat_id)
+    }
+
+    /// Returns the bubble accent color for a chat, defaulting to Signal Blue.
+    pub fn chat_bubble_color(&self, chat_id: &str) -> Rgb {
+        self.store
+            .get_sync_meta(&format!("chat_color:{chat_id}"))
+            .ok()
+            .flatten()
+            .and_then(|hex| Rgb::from_hex(&hex))
+            .unwrap_or_else(|| ChatColorPreset::SignalBlue.rgb())
+    }
+
+    /// Persists a chat's bubble accent color preset.
+    pub fn set_chat_bubble_color(
+        &mut self,
+        chat_id: &str,
+        preset: ChatColorPreset,
+    ) -> CoreResult<()> {
+        if self.store.get_chat(chat_id)?.is_none() {
+            return Err(CoreError::ChatNotFound(chat_id.to_string()));
+        }
+        self.store
+            .set_sync_meta(&format!("chat_color:{chat_id}"), preset.hex())
     }
 
     pub fn select_chat(&mut self, chat_id: &str) -> CoreResult<()> {
