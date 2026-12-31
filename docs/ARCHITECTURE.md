@@ -1,16 +1,14 @@
 # Architecture
 
-`signal-rs` is a Cargo workspace with a UI-agnostic core and two native desktop frontends. Domain state, persistence, media handling, and all mutations live in `signal-core`; the frontends only render state and translate user input into `AppController` actions.
+`signal-rs` is a Cargo workspace with a UI-agnostic core and a single native desktop frontend. Domain state, persistence, media handling, and all mutations live in `signal-core`; the GPUI frontend only renders state and translates user input into `AppController` actions.
 
 ```text
-┌─────────────────────────┐        ┌─────────────────────────┐
-│   signal-ui-iced        │        │   signal-ui-gpui        │
-│   iced 0.14             │        │   gpui 0.3              │
-│   sidebar · chat ·      │        │   sidebar · chat ·      │
-│   pickers · lightbox    │        │   pickers · panels      │
-└────────────┬────────────┘        └────────────┬────────────┘
-             │  UiMessage / AppController       │
-             └───────────────┬──────────────────┘
+┌──────────────────────────────────────────────────────────┐
+│                    signal-ui-gpui                        │
+│                    gpui 0.3                              │
+│           sidebar · chat · pickers · panels              │
+└────────────────────────────┬─────────────────────────────┘
+                             │  UiMessage / AppController
                              ▼
 ┌──────────────────────────────────────────────────────────┐
 │                     signal-core                          │
@@ -27,14 +25,13 @@
 | Crate | Responsibilities |
 |---|---|
 | `signal-core` | Domain models (`Chat`, `Message`, `MessageBody`, attachments, `ReplyQuote`), SQLCipher-backed `LocalStore` with FTS5 search, `MediaStore`, Unicode emoji catalog and skin tones, sticker registry, AMOLED `AmoledPalette` with WCAG contrast checks, sync/link state, and `AppController`. Also defines the `SignalService` transport trait plus `LocalSignalService` and `PresageServiceHook`. |
-| `signal-ui-iced` | `iced 0.14` client. Boots encrypted persistent storage with `load_or_create_db_key` + `AppController::open_encrypted_persistent` (falling back to demo data), renders the AMOLED Signal Desktop layout, emoji/sticker/reaction pickers, picture lightbox, and runs a 15-second background sync tick with `notify-rust` desktop notifications. |
-| `signal-ui-gpui` | `gpui 0.3` client. Renders the same layout and delegates all mutations to `AppController`, with keyboard-driven search/composer handling. |
+| `signal-ui-gpui` | `gpui 0.3` client. Boots encrypted persistent storage with `load_or_create_db_key` + `AppController::open_encrypted_persistent` (falling back to demo data), renders the AMOLED Signal Desktop layout, emoji/sticker/reaction pickers, picture lightbox, and runs a 15-second background sync tick with `notify-rust` desktop notifications. All mutations delegate to `AppController`, with keyboard-driven search/composer handling. |
 
-Neither frontend talks to SQLite or the filesystem directly; both call `AppController` methods so behavior remains consistent and testable headlessly.
+The frontend does not talk to SQLite or the filesystem directly; it calls `AppController` methods so behavior remains consistent and testable headlessly.
 
 ## Persistence: SQLCipher + FTS5
 
-`LocalStore` opens `signal.db` from the platform data directory (`directories::ProjectDirs`, fallback `.signal-rs/`). The Iced client generates a 64-hex-character key in `.db_key` (mode `0600` on Unix) and applies `PRAGMA key = '...'` before any query, encrypting the database at rest through `rusqlite`'s `bundled-sqlcipher` feature. Connections enable `PRAGMA foreign_keys = ON` and `PRAGMA journal_mode = WAL`.
+`LocalStore` opens `signal.db` from the platform data directory (`directories::ProjectDirs`, fallback `.signal-rs/`). The GPUI client generates a 64-hex-character key in `.db_key` (mode `0600` on Unix) and applies `PRAGMA key = '...'` before any query, encrypting the database at rest through `rusqlite`'s `bundled-sqlcipher` feature. Connections enable `PRAGMA foreign_keys = ON` and `PRAGMA journal_mode = WAL`.
 
 Schema:
 
@@ -54,7 +51,7 @@ Schema:
 - Pictures: validate PNG/JPEG/WebP/GIF headers and dimensions (default 10 MiB, 4096×4096), hash the bytes, and write `<root>/<shard>/<hash>.<ext>`. Identical bytes deduplicate to one file; metadata (`PictureAttachment`) records hash, dimensions, format, size, and caption.
 - Generic files and voice notes: write `<root>/<shard>/<hash>`, referenced by `FileAttachment` / `VoiceNoteAttachment`.
 
-Messages persist only these small references; frontends resolve bytes through `MediaStore::read_bytes` or `path_for`.
+Messages persist only these small references; the frontend resolves bytes through `MediaStore::read_bytes` or `path_for`.
 
 ## Transport: `SignalService` and `PresageServiceHook`
 

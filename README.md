@@ -2,7 +2,7 @@
 
 # signal-rs
 
-A fast, native, **AMOLED-first** Signal Desktop client written in Rust, featuring both **Iced** and **GPUI** frontends sharing a common core.
+A fast, native, **AMOLED-first** Signal Desktop client written in Rust, featuring a GPU-accelerated **GPUI 0.3** frontend backed by a UI-agnostic core.
 
 ## Highlights
 
@@ -12,10 +12,8 @@ A fast, native, **AMOLED-first** Signal Desktop client written in Rust, featurin
 - **Rich media messaging** — Pictures (PNG/JPEG/WebP/GIF validation, SHA-256 content-addressed store, native OS file picker, click-to-zoom lightbox), generic file attachments, and voice notes.
 - **Stickers** — Built-in sticker packs plus custom JSON pack import.
 - **Rich messaging** — Quoted replies, message edit and delete, disappearing messages timer, typing indicators, and read receipts toggle.
-- **Sync and linking** — Sync engine with incremental cursor, QR device linking (`sgnl://linkdevice?...`), background sync loop, desktop notifications (`notify-rust`), and a `PresageServiceHook` transport seam for `presage` / `libsignal`.
-- **Two native GPU frontends**:
-  - `signal-ui-iced` — Cross-platform native client built on [`iced`](https://iced.rs) `0.14`.
-  - `signal-ui-gpui` — GPU-accelerated native client built on [`gpui`](https://gpui.rs) `0.3`.
+- **Sync and linking** — Sync engine with incremental cursor, QR device linking (`sgnl://linkdevice?...`), background sync loop with desktop notifications (`notify-rust`), and a `PresageServiceHook` transport seam for `presage` / `libsignal`.
+- **Native GPU frontend** — `signal-ui-gpui`, built on [`gpui`](https://gpui.rs) `0.3`.
 
 ## Workspace Layout
 
@@ -23,7 +21,6 @@ A fast, native, **AMOLED-first** Signal Desktop client written in Rust, featurin
 signal-rs/
 ├── crates/
 │   ├── signal-core/     # Models, SQLCipher+FTS5 store, media, stickers, emojis, AMOLED theme, AppController
-│   ├── signal-ui-iced/  # Native AMOLED desktop frontend (iced 0.14)
 │   └── signal-ui-gpui/  # Native AMOLED desktop frontend (gpui 0.3)
 ├── assets/
 ├── docs/ARCHITECTURE.md
@@ -40,13 +37,7 @@ Run the full test suite:
 cargo test --workspace
 ```
 
-Launch the **Iced** AMOLED client:
-
-```bash
-cargo run -p signal-ui-iced
-```
-
-Launch the **GPUI** AMOLED client:
+Launch the AMOLED client:
 
 ```bash
 cargo run -p signal-ui-gpui
@@ -54,15 +45,15 @@ cargo run -p signal-ui-gpui
 
 ## Keyboard Shortcuts
 
-| Action | GPUI (`signal-ui-gpui`) | Iced (`signal-ui-iced`) |
-|---|---|---|
-| Send message / save edit | `Enter` | `Enter` in the composer |
-| Toggle search vs. composer focus | `Tab` | Click the search or composer field |
-| Clear focused search or composer text | `Ctrl+U` / `Cmd+U` | Select text and delete |
-| Clear search / unfocus search | `Esc` | Edit or clear the search field |
-| Close active picker (emoji, sticker, reactions) | `Esc` | Click the active picker toggle or close button |
+| Action | Shortcut |
+|---|---|
+| Send message / save edit | `Enter` |
+| Toggle search vs. composer focus | `Tab` |
+| Clear focused search or composer text | `Ctrl+U` / `Cmd+U` |
+| Clear search / unfocus search | `Esc` |
+| Close active picker (emoji, sticker, reactions) | `Esc` |
 
-Standard text-editing keys (arrow keys, `Backspace`, selection) work in both clients' text fields. The Iced client also runs a background sync tick every 15 seconds and emits `notify-rust` desktop notifications for muted-aware incoming messages.
+Standard text-editing keys (arrow keys, `Backspace`, selection) work in the text fields. The client runs a background sync tick every 15 seconds and emits `notify-rust` desktop notifications for muted-aware incoming messages.
 
 ## License
 

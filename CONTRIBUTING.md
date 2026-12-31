@@ -1,6 +1,6 @@
 # Contributing to signal-rs
 
-Thanks for contributing! signal-rs is a fast, native, AMOLED-first Signal Desktop client written in Rust, with two GPU frontends sharing one core.
+Thanks for contributing! signal-rs is a fast, native, AMOLED-first Signal Desktop client written in Rust, with a GPUI 0.3 frontend sharing one core.
 
 ## License
 
@@ -12,12 +12,11 @@ signal-rs is licensed under **AGPL-3.0-or-later** (see [LICENSE](LICENSE)). By c
 crates/
 ├── signal-core/     # UI-agnostic core: models, SQLCipher + FTS5 storage, media/sticker/emoji
 │                    # catalogs, AMOLED theme, sync engine, and AppController
-├── signal-ui-iced/  # Native desktop frontend built with iced 0.14
 └── signal-ui-gpui/  # Native desktop frontend built with gpui 0.3
 ```
 
-- Keep `signal-core` UI-agnostic; both frontends share `AppController`.
-- Frontends only render state and delegate mutations to `AppController` — never duplicate domain logic.
+- Keep `signal-core` UI-agnostic; `signal-ui-gpui` renders state through `AppController`.
+- The frontend only renders state and delegates mutations to `AppController` — never duplicate domain logic.
 - See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for crate boundaries, the database schema, and the media store.
 
 ## Development workflow (TDD)
@@ -26,10 +25,9 @@ crates/
 2. **Green**: implement the minimal change that makes the test pass.
 3. **Refactor & verify**: run the full quality gate below before committing.
 
-Run the clients locally:
+Run the client locally:
 
 ```bash
-cargo run -p signal-ui-iced
 cargo run -p signal-ui-gpui
 ```
 
