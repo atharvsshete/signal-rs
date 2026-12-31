@@ -17,7 +17,6 @@ description: Test-driven development, AMOLED Signal Desktop UI conventions, and 
 
 ## 2. Architecture & Crate Boundaries
 - `crates/signal-core`: UI-agnostic domain models, SQLCipher + FTS5 local persistence, SHA-256 content-addressed media store, complete Unicode/Signal emoji catalog (`emojis`), stickers, AMOLED palette, Signal service trait (`LocalSignalService` + `PresageServiceHook`), sync engine, and `AppController`.
-- `crates/signal-ui-iced`: Native `iced 0.14` frontend. Never duplicate domain logic; delegate all state mutations to `AppController`.
 - `crates/signal-ui-gpui`: Native `gpui 0.3` frontend. Never duplicate domain logic; delegate all state mutations to `AppController`.
 
 ## 3. Signal Desktop AMOLED Visual Standard
