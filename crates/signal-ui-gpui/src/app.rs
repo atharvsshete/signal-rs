@@ -688,13 +688,13 @@ impl SignalGpuiApp {
                     .flex()
                     .flex_col()
                     .gap_0()
-                    .p_3()
-                    .rounded_xl()
+                    .p_4()
+                    .rounded_2xl()
                     .bg(gpui::rgb(0xffffff));
                 for row in qr_matrix {
                     let mut qr_row = div().flex().gap_0();
                     for &is_dark in row {
-                        qr_row = qr_row.child(div().w(px(5.0)).h(px(5.0)).bg(if is_dark {
+                        qr_row = qr_row.child(div().w(px(6.0)).h(px(6.0)).bg(if is_dark {
                             gpui::rgb(0x000000)
                         } else {
                             gpui::rgb(0xffffff)
@@ -703,29 +703,50 @@ impl SignalGpuiApp {
                     qr = qr.child(qr_row);
                 }
                 details = details
+                    .items_center()
                     .child(
                         div()
-                            .text_base()
+                            .text_size(px(20.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(theme.text_primary)
                             .child(format!("Link {device_name} to Signal")),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_sm()
                             .text_color(theme.text_secondary)
-                            .child("1. Open Signal on your phone  2. Settings → Linked Devices  3. Tap Link New Device and scan this QR code"),
+                            .child("1. Open Signal on your phone  ·  2. Settings → Linked Devices  ·  3. Link New Device"),
                     )
+                    .child(qr)
                     .child(
                         div()
                             .flex()
-                            .gap_2()
+                            .items_center()
+                            .gap_3()
+                            .pt_2()
+                            .child(
+                                div()
+                                    .id("refresh-link-qr")
+                                    .px_4()
+                                    .py_2()
+                                    .rounded_full()
+                                    .bg(theme.accent_signal_blue)
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_on_accent)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.start_device_linking();
+                                        cx.notify();
+                                    }))
+                                    .child("Refresh QR"),
+                            )
                             .child(
                                 div()
                                     .id("close-link-panel")
-                                    .px_3()
+                                    .px_4()
                                     .py_2()
-                                    .rounded_md()
+                                    .rounded_full()
                                     .bg(theme.surface_3)
                                     .text_sm()
                                     .text_color(theme.text_primary)
@@ -742,13 +763,14 @@ impl SignalGpuiApp {
                 div()
                     .w_full()
                     .flex()
+                    .flex_col()
                     .items_center()
+                    .justify_center()
                     .gap_4()
-                    .p_4()
-                    .bg(theme.surface_1)
+                    .p_6()
+                    .bg(gpui::rgb(0x0A0A0E))
                     .border_b_1()
-                    .border_color(theme.border_subtle)
-                    .child(qr)
+                    .border_color(gpui::rgb(0x22222C))
                     .child(details)
             }
             LinkState::Linked {
@@ -788,25 +810,67 @@ impl SignalGpuiApp {
             LinkState::Unlinked => div()
                 .w_full()
                 .flex()
-                .p_4()
-                .bg(theme.surface_1)
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .p_6()
+                .bg(gpui::rgb(0x0A0A0E))
                 .border_b_1()
-                .border_color(theme.border_subtle)
+                .border_color(gpui::rgb(0x22222C))
                 .child(
                     div()
-                        .id("start-device-link")
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .bg(theme.accent_signal_blue)
-                        .text_sm()
-                        .text_color(theme.text_on_accent)
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.start_device_linking();
-                            cx.notify();
-                        }))
-                        .child("Generate Link QR"),
+                        .text_base()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme.text_primary)
+                        .child("Link your phone to Signal"),
+                )
+                .child(
+                    div().text_xs().text_color(theme.text_secondary).child(
+                        self.controller
+                            .status_banner
+                            .clone()
+                            .unwrap_or_else(|| "Click below to generate a Signal QR code".into()),
+                    ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("start-device-link")
+                                .px_4()
+                                .py_2()
+                                .rounded_full()
+                                .bg(theme.accent_signal_blue)
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text_on_accent)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.start_device_linking();
+                                    cx.notify();
+                                }))
+                                .child("Generate Signal QR"),
+                        )
+                        .child(
+                            div()
+                                .id("close-unlinked-panel")
+                                .px_4()
+                                .py_2()
+                                .rounded_full()
+                                .bg(theme.surface_3)
+                                .text_sm()
+                                .text_color(theme.text_primary)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.device_link_panel_open = false;
+                                    cx.notify();
+                                }))
+                                .child("Close"),
+                        ),
                 ),
         }
     }
