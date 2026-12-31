@@ -42,6 +42,9 @@ pub enum CoreError {
 
     #[error("signal service error: {0}")]
     Service(String),
+
+    #[error("storage error: {0}")]
+    Storage(String),
 }
 
 pub type CoreResult<T> = Result<T, CoreError>;

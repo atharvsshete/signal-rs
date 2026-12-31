@@ -1,4 +1,5 @@
 pub mod controller;
+pub mod desktop_import;
 pub mod emoji;
 pub mod error;
 pub mod media;
@@ -10,6 +11,9 @@ pub mod sync;
 pub mod theme;
 
 pub use controller::{ActivePicker, AppController, NotificationEvent};
+pub use desktop_import::{
+    DesktopImportReport, import_signal_desktop_db, read_signal_desktop_plaintext_key,
+};
 pub use emoji::{EmojiCatalog, EmojiCategory, EmojiEntry, QUICK_REACTIONS};
 pub use error::{CoreError, CoreResult};
 pub use media::{MediaLimits, MediaStore, generate_sample_png, validate_image_bytes};

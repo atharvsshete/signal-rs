@@ -19,6 +19,6 @@ image.workspace = true
 directories.workspace = true
 qrcode.workspace = true
 emojis = "0.9"
+tempfile.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
