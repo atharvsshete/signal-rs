@@ -12,7 +12,7 @@ use signal_core::{
     ActivePicker, AppController, AppPaths, Chat, ChatColorPreset, ChatKind, CoreResult,
     DeliveryStatus, EmojiCategory, LinkState, Message as CoreMessage, MessageBody,
     NotificationEvent, PictureAttachment, QUICK_REACTIONS, Rgb, SafetyNumber, SyncStatus,
-    generate_sample_png, load_or_create_db_key,
+    extract_urls, generate_sample_png, load_or_create_db_key,
 };
 use signal_presage::{PresageBridge, PresageEvent, parse_chat_target};
 use tempfile::TempDir;
@@ -240,8 +240,11 @@ impl SignalGpuiApp {
             .or_else(|_| AppController::open_persistent(paths.data_dir()));
         match opened {
             Ok(controller) => {
-                let presage_bridge =
-                    PresageBridge::spawn(paths.data_dir().join("presage.db"), db_key);
+                let presage_bridge = PresageBridge::spawn_with_media(
+                    paths.data_dir().join("presage.db"),
+                    Some(paths.media_dir().to_path_buf()),
+                    db_key,
+                );
                 presage_bridge.connect_if_registered();
                 let mut app = Self {
                     controller,
@@ -3763,6 +3766,55 @@ impl SignalGpuiApp {
                         })
                         .child(body.clone()),
                 );
+                let urls = extract_urls(body);
+                if !urls.is_empty() {
+                    let mut links_row = div().flex().flex_wrap().gap_1().pt_1();
+                    for (u_idx, url) in urls.into_iter().take(3).enumerate() {
+                        let open_url = url.clone();
+                        links_row = links_row.child(
+                            div()
+                                .id(("msg-link", idx * 10 + u_idx))
+                                .px_2()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(if msg.is_outgoing {
+                                    gpui::rgba(0x00000033)
+                                } else {
+                                    gpui::rgb(0x242430)
+                                })
+                                .hover(|s| s.opacity(0.85))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .text_xs()
+                                .text_color(if msg.is_outgoing {
+                                    theme.text_on_accent
+                                } else {
+                                    theme.accent_signal_blue
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let _ = std::process::Command::new("xdg-open")
+                                        .arg(&open_url)
+                                        .spawn();
+                                    this.controller.status_banner =
+                                        Some(format!("Opened {open_url}"));
+                                    cx.notify();
+                                }))
+                                .child(mono_icon(
+                                    "icons/link.svg",
+                                    px(11.0),
+                                    if msg.is_outgoing {
+                                        theme.text_on_accent
+                                    } else {
+                                        theme.accent_signal_blue
+                                    },
+                                ))
+                                .child(url),
+                        );
+                    }
+                    bubble = bubble.child(links_row);
+                }
             }
             MessageBody::Picture(pic) => {
                 let img_path = self.controller.media.path_for(&pic.hash, pic.format);
@@ -6509,6 +6561,86 @@ impl Render for SignalGpuiApp {
                     theme.text_primary,
                 )),
         );
+
+        if let Some(chat) = active_chat.as_ref()
+            && self
+                .controller
+                .is_message_request(&chat.id)
+                .unwrap_or(false)
+        {
+            let accept_id = chat.id.clone();
+            let decline_id = chat.id.clone();
+            main_pane = main_pane.child(
+                div()
+                    .w_full()
+                    .px_4()
+                    .py_3()
+                    .bg(gpui::rgb(0x12121A))
+                    .border_t_1()
+                    .border_color(gpui::rgb(0x242432))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_primary)
+                                    .child("Message Request"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.text_secondary)
+                                    .child("Accept to allow messages and share your profile"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("decline-msg-request")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_full()
+                                    .bg(theme.surface_3)
+                                    .text_xs()
+                                    .text_color(theme.danger)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let _ =
+                                            this.controller.decline_message_request(&decline_id);
+                                        cx.notify();
+                                    }))
+                                    .child("Block & Decline"),
+                            )
+                            .child(
+                                div()
+                                    .id("accept-msg-request")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_full()
+                                    .bg(theme.accent_signal_blue)
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_on_accent)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let _ = this.controller.accept_message_request(&accept_id);
+                                        cx.notify();
+                                    }))
+                                    .child("Accept"),
+                            ),
+                    ),
+            );
+        }
 
         main_pane = main_pane.child(composer);
         if let Some(picker) = self.render_picker(theme, cx) {
