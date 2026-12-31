@@ -1,7 +1,7 @@
 pub mod app;
 pub mod theme;
 
-use gpui::{App, Bounds, WindowBounds, WindowOptions, prelude::*, px, size};
+use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
 use gpui_platform::application;
 
 use crate::app::SignalGpuiApp;
@@ -9,14 +9,24 @@ use crate::app::SignalGpuiApp;
 pub fn run() {
     application().run(|cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1100.0), px(740.0)), cx);
-        cx.open_window(
+        let task = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("signal-rs (GPUI AMOLED)".into()),
+                    ..Default::default()
+                }),
+                app_id: Some("signal-rs".into()),
                 ..Default::default()
             },
             |_, cx| cx.new(|cx| SignalGpuiApp::new_persistent(Some(cx))),
-        )
-        .detach_and_log_err(cx);
+        );
+        cx.spawn(async move |_| {
+            if let Err(err) = task.await {
+                eprintln!("signal-ui-gpui: failed to open window: {err:#}");
+            }
+        })
+        .detach();
         cx.activate(true);
     });
 }
