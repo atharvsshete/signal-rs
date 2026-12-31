@@ -4,18 +4,19 @@ use std::time::Duration;
 
 use chrono::{DateTime, Local, Utc};
 use gpui::{
-    ClipboardItem, Context, FocusHandle, KeyDownEvent, SharedString, Task, Window, div, img,
-    prelude::*, px,
+    ClipboardItem, Context, FocusHandle, FontWeight, KeyDownEvent, ScrollHandle, SharedString,
+    Task, Window, div, img, prelude::*, px,
 };
 use signal_core::emoji::SkinTone;
 use signal_core::{
     ActivePicker, AppController, AppPaths, Chat, ChatColorPreset, ChatKind, CoreResult,
-    EmojiCategory, LinkState, Message as CoreMessage, MessageBody, NotificationEvent,
-    PictureAttachment, QUICK_REACTIONS, Rgb, SafetyNumber, SyncStatus, generate_sample_png,
-    load_or_create_db_key,
+    DeliveryStatus, EmojiCategory, LinkState, Message as CoreMessage, MessageBody,
+    NotificationEvent, PictureAttachment, QUICK_REACTIONS, Rgb, SafetyNumber, SyncStatus,
+    generate_sample_png, load_or_create_db_key,
 };
 use tempfile::TempDir;
 
+use crate::icons::mono_icon;
 use crate::theme::{GpuiAmoledTheme, to_gpui_color};
 
 const DISAPPEARING_TIMER_PRESETS: [Option<u64>; 4] = [None, Some(30), Some(300), Some(3600)];
@@ -39,6 +40,13 @@ enum FormField {
     AddGroupMember,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct BubbleContext {
+    is_group: bool,
+    prev_same_sender: bool,
+    next_same_sender: bool,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SharedMediaItems {
     pub photos: Vec<String>,
@@ -56,7 +64,6 @@ pub struct SignalGpuiApp {
     chat_filter: ChatFilter,
     in_chat_search_open: bool,
     in_chat_search_query: String,
-    sync_panel_open: bool,
     device_link_panel_open: bool,
     new_chat_open: bool,
     preferences_open: bool,
@@ -65,6 +72,11 @@ pub struct SignalGpuiApp {
     media_drawer_open: bool,
     poll_creator_open: bool,
     view_once_enabled: bool,
+    attach_menu_open: bool,
+    sidebar_more_open: bool,
+    feed_scroll_handle: ScrollHandle,
+    needs_scroll_bottom: bool,
+    open_message_menu_id: Option<String>,
     forward_message_id: Option<String>,
     form_focus: Option<FormField>,
     direct_name: String,
@@ -95,7 +107,6 @@ impl SignalGpuiApp {
             chat_filter: ChatFilter::All,
             in_chat_search_open: false,
             in_chat_search_query: String::new(),
-            sync_panel_open: false,
             device_link_panel_open: false,
             new_chat_open: false,
             preferences_open: false,
@@ -104,6 +115,11 @@ impl SignalGpuiApp {
             media_drawer_open: false,
             poll_creator_open: false,
             view_once_enabled: false,
+            attach_menu_open: false,
+            sidebar_more_open: false,
+            feed_scroll_handle: ScrollHandle::new(),
+            needs_scroll_bottom: true,
+            open_message_menu_id: None,
             forward_message_id: None,
             form_focus: None,
             direct_name: String::new(),
@@ -136,7 +152,6 @@ impl SignalGpuiApp {
                     chat_filter: ChatFilter::All,
                     in_chat_search_open: false,
                     in_chat_search_query: String::new(),
-                    sync_panel_open: false,
                     device_link_panel_open: false,
                     new_chat_open: false,
                     preferences_open: false,
@@ -145,6 +160,11 @@ impl SignalGpuiApp {
                     media_drawer_open: false,
                     poll_creator_open: false,
                     view_once_enabled: false,
+                    attach_menu_open: false,
+                    sidebar_more_open: false,
+                    feed_scroll_handle: ScrollHandle::new(),
+                    needs_scroll_bottom: true,
+                    open_message_menu_id: None,
                     forward_message_id: None,
                     form_focus: None,
                     direct_name: String::new(),
@@ -337,6 +357,8 @@ impl SignalGpuiApp {
         }
         if let Err(err) = self.controller.send_current_composer() {
             self.controller.status_banner = Some(err.to_string());
+        } else {
+            self.needs_scroll_bottom = true;
         }
     }
 
@@ -573,6 +595,9 @@ impl SignalGpuiApp {
     pub fn select_chat(&mut self, chat_id: &str) {
         let _ = self.controller.select_chat(chat_id);
         self.search_focused = false;
+        self.sidebar_more_open = false;
+        self.open_message_menu_id = None;
+        self.needs_scroll_bottom = true;
     }
 
     pub fn send_composer(&mut self) {
@@ -1331,9 +1356,80 @@ impl SignalGpuiApp {
                                 }
                             )),
                     )
-                    .child(div().text_xs().text_color(theme.text_secondary).child(
-                        "Signal Blue • AMOLED black • device linking and sync are in the sidebar",
-                    ))
+                    .child({
+                        let link_summary = match &self.controller.link_state {
+                            LinkState::Unlinked => "Unlinked".to_string(),
+                            LinkState::PendingQr { .. } => "Linking…".to_string(),
+                            LinkState::Linked { device_id, .. } => format!("Linked #{device_id}"),
+                        };
+                        let sync_summary = match &self.controller.sync_status {
+                            SyncStatus::Idle => "Not synced yet".to_string(),
+                            SyncStatus::Syncing => "Syncing…".to_string(),
+                            SyncStatus::Synced { cursor, .. } => {
+                                format!("Synced · cursor {cursor}")
+                            }
+                            SyncStatus::Error(err) => format!("Sync error: {err}"),
+                        };
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .p_3()
+                            .rounded_lg()
+                            .bg(theme.surface_2)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.text_secondary)
+                                    .child(format!("Linked devices · {link_summary}")),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.text_muted)
+                                    .child(sync_summary),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("sync-now")
+                                            .flex_1()
+                                            .px_3()
+                                            .py_1p5()
+                                            .rounded_md()
+                                            .bg(theme.accent_signal_blue)
+                                            .text_xs()
+                                            .text_color(theme.text_on_accent)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.sync_now();
+                                                cx.notify();
+                                            }))
+                                            .child("Sync Now"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("link-device")
+                                            .flex_1()
+                                            .px_3()
+                                            .py_1p5()
+                                            .rounded_md()
+                                            .bg(theme.surface_3)
+                                            .text_xs()
+                                            .text_color(theme.text_primary)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.preferences_open = false;
+                                                this.toggle_device_link_panel();
+                                                cx.notify();
+                                            }))
+                                            .child("Link Device"),
+                                    ),
+                            )
+                    })
                     .child(
                         div()
                             .id("open-shortcuts")
@@ -1941,8 +2037,169 @@ impl SignalGpuiApp {
             )
     }
 
-    fn render_sidebar(&self, theme: GpuiAmoledTheme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_nav_rail(&self, theme: GpuiAmoledTheme, cx: &mut Context<Self>) -> impl IntoElement {
         let unread_total = self.controller.total_unread_count().unwrap_or(0);
+        let in_chats = self.chat_filter != ChatFilter::Archived;
+
+        div()
+            .w(px(56.0))
+            .h_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_between()
+            .py_3()
+            .bg(gpui::rgb(0x080808))
+            .border_r_1()
+            .border_color(gpui::rgb(0x161618))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .id("rail-menu")
+                            .size(px(36.0))
+                            .rounded(px(8.0))
+                            .hover(|s| s.bg(gpui::rgb(0x18181D)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sidebar_more_open = !this.sidebar_more_open;
+                                cx.notify();
+                            }))
+                            .child(mono_icon("icons/menu.svg", px(20.0), theme.text_primary)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("rail-chats")
+                                    .relative()
+                                    .size(px(40.0))
+                                    .rounded(px(10.0))
+                                    .bg(if in_chats {
+                                        gpui::rgb(0x1C1C20)
+                                    } else {
+                                        gpui::rgb(0x080808)
+                                    })
+                                    .hover(|s| s.bg(gpui::rgb(0x18181D)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.chat_filter = ChatFilter::All;
+                                        cx.notify();
+                                    }))
+                                    .child(mono_icon(
+                                        "icons/chats.svg",
+                                        px(20.0),
+                                        if in_chats {
+                                            theme.text_primary
+                                        } else {
+                                            theme.text_secondary
+                                        },
+                                    ))
+                                    .when(unread_total > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .absolute()
+                                                .top(px(5.0))
+                                                .right(px(5.0))
+                                                .size(px(8.0))
+                                                .rounded_full()
+                                                .bg(theme.accent_signal_blue),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("rail-calls")
+                                    .size(px(40.0))
+                                    .rounded(px(10.0))
+                                    .hover(|s| s.bg(gpui::rgb(0x18181D)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.controller.status_banner = Some(
+                                            "Voice & video calls require a linked presage device"
+                                                .into(),
+                                        );
+                                        cx.notify();
+                                    }))
+                                    .child(mono_icon(
+                                        "icons/calls.svg",
+                                        px(19.0),
+                                        theme.text_secondary,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("rail-stories")
+                                    .size(px(40.0))
+                                    .rounded(px(10.0))
+                                    .hover(|s| s.bg(gpui::rgb(0x18181D)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.controller.status_banner =
+                                            Some("No stories available yet".into());
+                                        cx.notify();
+                                    }))
+                                    .child(mono_icon(
+                                        "icons/stories.svg",
+                                        px(19.0),
+                                        theme.text_secondary,
+                                    )),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("rail-settings")
+                    .size(px(40.0))
+                    .rounded(px(10.0))
+                    .bg(if self.preferences_open {
+                        gpui::rgb(0x1C1C20)
+                    } else {
+                        gpui::rgb(0x080808)
+                    })
+                    .hover(|s| s.bg(gpui::rgb(0x18181D)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.preferences_open = !this.preferences_open;
+                        this.shortcuts_open = false;
+                        cx.notify();
+                    }))
+                    .child(mono_icon(
+                        "icons/settings.svg",
+                        px(20.0),
+                        if self.preferences_open {
+                            theme.text_primary
+                        } else {
+                            theme.text_secondary
+                        },
+                    )),
+            )
+    }
+
+    fn render_sidebar(&self, theme: GpuiAmoledTheme, cx: &mut Context<Self>) -> impl IntoElement {
         let chats = if self.chat_filter == ChatFilter::Archived {
             self.controller.archived_chats().unwrap_or_default()
         } else {
@@ -1951,27 +2208,24 @@ impl SignalGpuiApp {
         let archived_count = self
             .controller
             .archived_chats()
-            .map_or(0, |chats| chats.len());
+            .map_or(0, |items| items.len());
         let has_search = !self.controller.search_query.trim().is_empty();
-        let link_summary = match &self.controller.link_state {
-            LinkState::Unlinked => "Unlinked".to_string(),
-            LinkState::PendingQr { .. } => "Linking…".to_string(),
-            LinkState::Linked { device_id, .. } => format!("Linked #{device_id}"),
-        };
-        let sync_summary = match &self.controller.sync_status {
-            SyncStatus::Idle => "Not synced yet".to_string(),
-            SyncStatus::Syncing => "Syncing…".to_string(),
-            SyncStatus::Synced { cursor, .. } => format!("Synced • cursor {cursor}"),
-            SyncStatus::Error(error) => format!("Sync failed: {error}"),
-        };
 
         let search_placeholder: SharedString = if self.controller.search_query.is_empty() {
-            "Search messages (FTS5)...".into()
+            "Search".into()
         } else {
             self.controller.search_query.clone().into()
         };
 
-        let mut list = div().flex().flex_col().gap_2().flex_1().overflow_hidden();
+        let mut list = div()
+            .id("chat-list")
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .flex_1()
+            .overflow_y_scroll()
+            .px_2()
+            .pb_2();
 
         if has_search {
             let results: Vec<_> = self
@@ -1988,6 +2242,8 @@ impl SignalGpuiApp {
             if results.is_empty() {
                 list = list.child(
                     div()
+                        .px_3()
+                        .py_4()
                         .text_sm()
                         .text_color(theme.text_muted)
                         .child("No matching messages"),
@@ -2001,11 +2257,11 @@ impl SignalGpuiApp {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .p_2()
-                            .rounded_md()
-                            .bg(theme.surface_2)
-                            .border_1()
-                            .border_color(theme.border_subtle)
+                            .px_3()
+                            .py_2()
+                            .rounded_xl()
+                            .bg(gpui::rgb(0x121217))
+                            .hover(|s| s.bg(gpui::rgb(0x1B1B22)))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.select_chat(&chat_id);
@@ -2028,34 +2284,117 @@ impl SignalGpuiApp {
                 }
             }
         } else {
-            for (idx, chat) in filter_chats(chats, self.chat_filter == ChatFilter::Unread)
-                .into_iter()
-                .enumerate()
-            {
+            let filtered = filter_chats(chats, self.chat_filter == ChatFilter::Unread);
+            let has_pinned =
+                self.chat_filter == ChatFilter::All && filtered.iter().any(|c| c.pinned);
+            let has_unpinned =
+                self.chat_filter == ChatFilter::All && filtered.iter().any(|c| !c.pinned);
+            let mut emitted_pinned_hdr = false;
+            let mut emitted_chats_hdr = false;
+
+            for (idx, chat) in filtered.into_iter().enumerate() {
+                if has_pinned && chat.pinned && !emitted_pinned_hdr {
+                    emitted_pinned_hdr = true;
+                    list = list.child(
+                        div()
+                            .px_3()
+                            .pt_1()
+                            .pb_1()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_secondary)
+                            .child("Pinned"),
+                    );
+                } else if has_pinned && has_unpinned && !chat.pinned && !emitted_chats_hdr {
+                    emitted_chats_hdr = true;
+                    list = list.child(
+                        div()
+                            .px_3()
+                            .pt_3()
+                            .pb_1()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_secondary)
+                            .child("Chats"),
+                    );
+                }
                 list = list.child(self.render_chat_row(idx, chat, theme, cx));
+            }
+
+            if self.chat_filter == ChatFilter::All {
+                list = list.child(
+                    div()
+                        .id("inline-archived-chats")
+                        .mt_3()
+                        .py_2()
+                        .rounded_lg()
+                        .hover(|s| s.bg(gpui::rgb(0x121216)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.chat_filter = ChatFilter::Archived;
+                            cx.notify();
+                        }))
+                        .child(mono_icon("icons/archive.svg", px(16.0), theme.text_primary))
+                        .child(
+                            div()
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text_primary)
+                                .child("Archived Chats"),
+                        )
+                        .when(archived_count > 0, |row| {
+                            row.child(
+                                div()
+                                    .min_w(px(18.0))
+                                    .h(px(18.0))
+                                    .px_1p5()
+                                    .rounded_full()
+                                    .bg(gpui::rgb(0x282830))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text_primary)
+                                    .child(archived_count.to_string()),
+                            )
+                        }),
+                );
             }
         }
 
-        div()
-            .w(px(300.0))
+        let heading = if self.chat_filter == ChatFilter::Archived {
+            "Archived"
+        } else {
+            "Chats"
+        };
+
+        let mut sidebar = div()
+            .w(px(280.0))
             .h_full()
             .flex()
             .flex_col()
-            .gap_3()
-            .p_3()
-            .bg(theme.surface_1)
+            .bg(gpui::rgb(0x080808))
             .border_r_1()
-            .border_color(theme.border_subtle)
+            .border_color(gpui::rgb(0x161618))
             .child(
                 div()
+                    .h(px(52.0))
+                    .px_4()
                     .flex()
                     .items_center()
                     .justify_between()
                     .child(
                         div()
-                            .text_lg()
+                            .text_size(px(20.0))
+                            .line_height(px(22.0))
+                            .font_weight(FontWeight::BOLD)
                             .text_color(theme.text_primary)
-                            .child("signal-rs"),
+                            .child(heading),
                     )
                     .child(
                         div()
@@ -2065,227 +2404,228 @@ impl SignalGpuiApp {
                             .child(
                                 div()
                                     .id("new-chat")
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(theme.surface_3)
-                                    .text_xs()
-                                    .text_color(theme.text_primary)
+                                    .size(px(32.0))
+                                    .rounded_full()
+                                    .hover(|s| s.bg(gpui::rgb(0x1B1B22)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.new_chat_open = !this.new_chat_open;
+                                        this.sidebar_more_open = false;
                                         cx.notify();
                                     }))
-                                    .child("+"),
+                                    .child(mono_icon(
+                                        "icons/compose.svg",
+                                        px(18.0),
+                                        theme.text_primary,
+                                    )),
                             )
                             .child(
                                 div()
-                                    .id("sidebar-note-to-self")
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(theme.surface_3)
-                                    .text_xs()
-                                    .text_color(theme.text_primary)
+                                    .id("sidebar-more")
+                                    .size(px(32.0))
+                                    .rounded_full()
+                                    .when(self.sidebar_more_open, |el| el.bg(gpui::rgb(0x1B1B22)))
+                                    .hover(|s| s.bg(gpui::rgb(0x1B1B22)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Err(err) = this.open_note_to_self() {
-                                            this.controller.status_banner = Some(err.to_string());
-                                        }
+                                        this.sidebar_more_open = !this.sidebar_more_open;
                                         cx.notify();
                                     }))
-                                    .child("📝"),
-                            )
-                            .child(
-                                div()
-                                    .id("sidebar-preferences")
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(theme.surface_3)
-                                    .text_xs()
-                                    .text_color(theme.text_primary)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.preferences_open = !this.preferences_open;
-                                        this.shortcuts_open = false;
-                                        cx.notify();
-                                    }))
-                                    .child("⚙"),
+                                    .child(mono_icon(
+                                        "icons/more.svg",
+                                        px(18.0),
+                                        theme.text_primary,
+                                    )),
                             ),
                     ),
-            )
-            .child(
+            );
+
+        if self.sidebar_more_open {
+            sidebar = sidebar.child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(filter_tab(
-                        "filter-all",
-                        "All".into(),
-                        self.chat_filter == ChatFilter::All,
-                        theme,
-                        cx,
-                        ChatFilter::All,
-                    ))
-                    .child(filter_tab(
-                        "filter-unread",
-                        if unread_total > 0 {
-                            format!("Unread {unread_total}")
-                        } else {
-                            "Unread".into()
-                        },
-                        self.chat_filter == ChatFilter::Unread,
-                        theme,
-                        cx,
-                        ChatFilter::Unread,
-                    ))
-                    .child(filter_tab(
-                        "filter-archived",
-                        format!("Archived ({archived_count})"),
-                        self.chat_filter == ChatFilter::Archived,
-                        theme,
-                        cx,
-                        ChatFilter::Archived,
-                    )),
-            )
-            .child(
-                div()
+                    .mx_3()
+                    .mb_2()
+                    .p_1p5()
+                    .rounded_xl()
+                    .bg(gpui::rgb(0x14141A))
+                    .border_1()
+                    .border_color(gpui::rgb(0x23232C))
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .p_2()
-                    .rounded_md()
-                    .bg(theme.surface_2)
+                    .gap_0p5()
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(theme.text_primary)
-                                    .child("Sync & Device Linking"),
-                            )
-                            .child(
-                                div()
-                                    .id("toggle-sync-panel")
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(theme.surface_3)
-                                    .text_xs()
-                                    .text_color(theme.text_secondary)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.sync_panel_open = !this.sync_panel_open;
-                                        cx.notify();
-                                    }))
-                                    .child(if self.sync_panel_open {
-                                        "Hide"
-                                    } else {
-                                        "Manage"
-                                    }),
-                            ),
+                            .id("menu-note-to-self")
+                            .px_3()
+                            .py_1p5()
+                            .rounded_lg()
+                            .hover(|s| s.bg(gpui::rgb(0x20202A)))
+                            .text_xs()
+                            .text_color(theme.text_primary)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sidebar_more_open = false;
+                                if let Err(err) = this.open_note_to_self() {
+                                    this.controller.status_banner = Some(err.to_string());
+                                }
+                                cx.notify();
+                            }))
+                            .child("Note to Self"),
                     )
-                    .child(if self.sync_panel_open {
+                    .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.text_secondary)
-                                    .child(format!("Device: {link_summary}")),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.text_secondary)
-                                    .child(format!("Sync: {sync_summary}")),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .id("sync-now")
-                                            .flex_1()
-                                            .px_2()
-                                            .py_1()
-                                            .rounded_md()
-                                            .bg(theme.accent_signal_blue)
-                                            .text_xs()
-                                            .text_color(theme.text_on_accent)
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.sync_now();
-                                                cx.notify();
-                                            }))
-                                            .child("Sync"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("link-device")
-                                            .flex_1()
-                                            .px_2()
-                                            .py_1()
-                                            .rounded_md()
-                                            .bg(theme.surface_3)
-                                            .text_xs()
-                                            .text_color(theme.text_primary)
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.toggle_device_link_panel();
-                                                cx.notify();
-                                            }))
-                                            .child(if self.device_link_panel_open {
-                                                "Close Link"
-                                            } else {
-                                                "Link Device"
-                                            }),
-                                    ),
-                            )
-                    } else {
+                            .id("menu-archived")
+                            .px_3()
+                            .py_1p5()
+                            .rounded_lg()
+                            .hover(|s| s.bg(gpui::rgb(0x20202A)))
+                            .text_xs()
+                            .text_color(theme.text_primary)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sidebar_more_open = false;
+                                this.chat_filter = if this.chat_filter == ChatFilter::Archived {
+                                    ChatFilter::All
+                                } else {
+                                    ChatFilter::Archived
+                                };
+                                cx.notify();
+                            }))
+                            .child(if self.chat_filter == ChatFilter::Archived {
+                                "Back to Chats".to_string()
+                            } else {
+                                format!("Archived chats ({archived_count})")
+                            }),
+                    )
+                    .child(
                         div()
-                    }),
-            )
+                            .id("menu-preferences")
+                            .px_3()
+                            .py_1p5()
+                            .rounded_lg()
+                            .hover(|s| s.bg(gpui::rgb(0x20202A)))
+                            .text_xs()
+                            .text_color(theme.text_primary)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sidebar_more_open = false;
+                                this.preferences_open = true;
+                                cx.notify();
+                            }))
+                            .child("Settings"),
+                    ),
+            );
+        }
+
+        sidebar = sidebar
             .child(
                 div()
-                    .id("fts5-search-bar")
                     .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .bg(theme.surface_2)
-                    .border_1()
-                    .border_color(if self.search_focused {
-                        theme.accent_signal_blue
-                    } else {
-                        theme.border_subtle
-                    })
-                    .text_sm()
-                    .text_color(if self.controller.search_query.is_empty() {
-                        theme.text_muted
-                    } else {
-                        theme.text_primary
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.search_focused = true;
-                        cx.notify();
-                    }))
-                    .child({
-                        let mut input = div().flex().items_center().child(search_placeholder);
-                        if self.search_focused {
-                            input = input.child(div().text_color(theme.text_muted).child("|"));
-                        }
-                        input
-                    }),
+                    .pb_2p5()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("fts5-search-bar")
+                            .flex_1()
+                            .h(px(34.0))
+                            .px_3()
+                            .rounded(px(8.0))
+                            .bg(gpui::rgb(0x141416))
+                            .border_1()
+                            .border_color(if self.search_focused {
+                                theme.accent_signal_blue
+                            } else {
+                                gpui::rgb(0x141416)
+                            })
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_size(px(14.0))
+                            .text_color(if self.controller.search_query.is_empty() {
+                                theme.text_muted
+                            } else {
+                                theme.text_primary
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.search_focused = true;
+                                this.form_focus = None;
+                                cx.notify();
+                            }))
+                            .child(mono_icon("icons/search.svg", px(15.0), theme.text_muted))
+                            .child({
+                                let mut input = div().flex().items_center().overflow_hidden();
+                                if self.search_focused && self.controller.search_query.is_empty() {
+                                    input = input.child(
+                                        div()
+                                            .w(px(1.5))
+                                            .h(px(15.0))
+                                            .mr(px(1.0))
+                                            .bg(theme.accent_signal_blue),
+                                    );
+                                }
+                                input = input.child(search_placeholder);
+                                if self.search_focused && !self.controller.search_query.is_empty() {
+                                    input = input.child(
+                                        div()
+                                            .w(px(1.5))
+                                            .h(px(15.0))
+                                            .ml(px(1.0))
+                                            .bg(theme.accent_signal_blue),
+                                    );
+                                }
+                                input
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("filter-unread")
+                            .size(px(32.0))
+                            .rounded_full()
+                            .when(self.chat_filter == ChatFilter::Unread, |el| {
+                                el.bg(theme.accent_signal_blue)
+                            })
+                            .hover(|s| {
+                                s.bg(if self.chat_filter == ChatFilter::Unread {
+                                    theme.accent_signal_blue_hover
+                                } else {
+                                    gpui::rgb(0x1B1B22)
+                                })
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.chat_filter = if this.chat_filter == ChatFilter::Unread {
+                                    ChatFilter::All
+                                } else {
+                                    ChatFilter::Unread
+                                };
+                                cx.notify();
+                            }))
+                            .child(mono_icon(
+                                "icons/filter.svg",
+                                px(17.0),
+                                if self.chat_filter == ChatFilter::Unread {
+                                    theme.text_on_accent
+                                } else {
+                                    theme.text_secondary
+                                },
+                            )),
+                    ),
             )
-            .child(list)
+            .child(list);
+
+        sidebar
     }
 
     fn render_chat_row(
@@ -2303,58 +2643,33 @@ impl SignalGpuiApp {
             .last_message_preview
             .clone()
             .unwrap_or_else(|| "No messages yet".to_string());
+        let time_label = chat
+            .last_message_at
+            .and_then(DateTime::<Utc>::from_timestamp_millis)
+            .map(|ts| ts.with_timezone(&Local).format("%H:%M").to_string())
+            .unwrap_or_default();
         let draft = self.controller.draft_for_chat(&chat.id);
         let chat_id = chat.id.clone();
 
-        let mut title_row = div().flex().items_center().justify_between().child(
-            div()
-                .text_sm()
-                .text_color(theme.text_primary)
-                .child(chat.title.clone()),
-        );
-        if chat.pinned || chat.muted {
-            let indicators = format!(
-                "{}{}",
-                if chat.pinned { "📌" } else { "" },
-                if chat.muted { " 🔇" } else { "" }
-            );
-            title_row = title_row.child(
-                div()
-                    .text_xs()
-                    .text_color(theme.text_secondary)
-                    .child(indicators),
-            );
-        }
-
-        if chat.unread_count > 0 {
-            title_row = title_row.child(
-                div()
-                    .px_2()
-                    .rounded_md()
-                    .bg(theme.accent_signal_blue)
-                    .text_xs()
-                    .text_color(theme.text_on_accent)
-                    .child(chat.unread_count.to_string()),
-            );
-        }
-
         div()
             .id(("chat-row", idx))
+            .h(px(64.0))
             .flex()
             .items_center()
             .gap_3()
-            .p_2()
-            .rounded_lg()
+            .px_3()
+            .rounded_xl()
             .bg(if is_active {
-                theme.surface_3
+                gpui::rgb(0x1A1A1F)
             } else {
-                theme.surface_1
+                gpui::rgb(0x080808)
             })
-            .border_1()
-            .border_color(if is_active {
-                theme.accent_signal_blue
-            } else {
-                theme.surface_1
+            .hover(|s| {
+                s.bg(if is_active {
+                    gpui::rgb(0x1A1A1F)
+                } else {
+                    gpui::rgb(0x121216)
+                })
             })
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -2363,62 +2678,154 @@ impl SignalGpuiApp {
             }))
             .child(
                 div()
-                    .size(px(36.0))
+                    .size(px(48.0))
+                    .flex_shrink_0()
                     .rounded_full()
                     .bg(avatar_color)
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_xs()
+                    .text_size(px(15.0))
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.text_on_accent)
                     .child(chat.initials()),
             )
-            .child({
-                let mut details = div()
+            .child(
+                div()
                     .flex_1()
+                    .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .overflow_hidden()
-                    .child(title_row)
-                    .child(div().text_xs().text_color(theme.text_secondary).child(
-                        if chat.is_group() {
-                            format!("Group • {preview}")
-                        } else {
-                            preview
-                        },
-                    ));
-                if let Some(draft) = draft {
-                    details = details.child(
+                    .gap_0p5()
+                    .child(
                         div()
-                            .text_xs()
-                            .text_color(theme.accent_signal_blue)
-                            .child(format!("Draft: {draft}")),
-                    );
-                }
-                details
-            })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(px(15.0))
+                                            .line_height(px(20.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_primary)
+                                            .child(chat.title.clone()),
+                                    )
+                                    .when(chat.muted, |row| {
+                                        row.child(mono_icon(
+                                            "icons/mute.svg",
+                                            px(13.0),
+                                            theme.text_muted,
+                                        ))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(11.0))
+                                    .line_height(px(14.0))
+                                    .text_color(theme.text_muted)
+                                    .child(time_label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(if let Some(draft) = draft {
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(13.0))
+                                    .line_height(px(18.0))
+                                    .text_color(theme.accent_signal_blue)
+                                    .child(format!("Draft: {draft}"))
+                            } else {
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(13.0))
+                                    .line_height(px(18.0))
+                                    .text_color(theme.text_secondary)
+                                    .child(preview)
+                            })
+                            .when(chat.unread_count > 0, |row| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .min_w(px(20.0))
+                                        .h(px(20.0))
+                                        .px_1p5()
+                                        .rounded_full()
+                                        .bg(theme.accent_signal_blue)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.text_on_accent)
+                                        .child(chat.unread_count.to_string()),
+                                )
+                            }),
+                    ),
+            )
     }
 
     fn render_message_bubble(
         &self,
         idx: usize,
         msg: CoreMessage,
+        ctx: BubbleContext,
         theme: GpuiAmoledTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let BubbleContext {
+            is_group,
+            prev_same_sender,
+            next_same_sender,
+        } = ctx;
         let msg_id = msg.id.clone();
+        let is_sticker = matches!(msg.body, MessageBody::Sticker(_));
+        let is_picture = matches!(msg.body, MessageBody::Picture(ref pic) if !pic.view_once);
+        let menu_open = self.open_message_menu_id.as_deref() == Some(msg_id.as_str());
+        let rx_picker_open = matches!(
+            &self.controller.active_picker,
+            ActivePicker::Reaction { message_id } if message_id == &msg_id
+        );
 
         let mut bubble = div()
             .flex()
             .flex_col()
-            .gap_1()
-            .max_w(px(440.0))
-            .p_3()
-            .rounded_xl();
+            .max_w(px(370.0))
+            .overflow_hidden()
+            .rounded(px(18.0));
 
-        if matches!(msg.body, MessageBody::Sticker(_)) {
-            bubble = bubble.bg(theme.canvas);
+        if !is_picture {
+            bubble = bubble.gap_1();
+        }
+
+        if is_sticker {
+            bubble = bubble.bg(theme.canvas).p_0();
         } else if msg.is_outgoing {
             let color = self
                 .controller
@@ -2428,14 +2835,33 @@ impl SignalGpuiApp {
                 .map(to_gpui_color)
                 .unwrap_or(theme.bubble_outgoing);
             bubble = bubble.bg(color);
+            if prev_same_sender {
+                bubble = bubble.rounded_tr(px(4.0));
+            }
+            if next_same_sender {
+                bubble = bubble.rounded_br(px(4.0));
+            }
+            if is_picture {
+                bubble = bubble.w(px(300.0)).p_0();
+            } else {
+                bubble = bubble.px_3().py_2();
+            }
         } else {
-            bubble = bubble
-                .bg(theme.bubble_incoming)
-                .border_1()
-                .border_color(theme.border_subtle);
+            bubble = bubble.bg(gpui::rgb(0x1C1C1F));
+            if prev_same_sender {
+                bubble = bubble.rounded_tl(px(4.0));
+            }
+            if next_same_sender {
+                bubble = bubble.rounded_bl(px(4.0));
+            }
+            if is_picture {
+                bubble = bubble.w(px(300.0)).p_0();
+            } else {
+                bubble = bubble.px_3().py_2();
+            }
         }
 
-        if !msg.is_outgoing {
+        if is_group && !msg.is_outgoing {
             bubble = bubble.child(
                 div()
                     .text_xs()
@@ -2448,7 +2874,7 @@ impl SignalGpuiApp {
                 div()
                     .text_xs()
                     .text_color(if msg.is_outgoing {
-                        theme.text_on_accent
+                        gpui::rgba(0xffffffb8)
                     } else {
                         theme.text_secondary
                     })
@@ -2468,22 +2894,39 @@ impl SignalGpuiApp {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .px_2()
-                    .py_1()
+                    .gap_0p5()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_lg()
                     .border_l_2()
-                    .border_color(theme.accent_signal_blue)
-                    .bg(theme.surface_2)
+                    .border_color(if msg.is_outgoing {
+                        theme.text_on_accent
+                    } else {
+                        theme.accent_signal_blue
+                    })
+                    .bg(if msg.is_outgoing {
+                        gpui::rgba(0x00000033)
+                    } else {
+                        gpui::rgb(0x22222A)
+                    })
                     .child(
                         div()
                             .text_xs()
-                            .text_color(theme.accent_signal_blue)
+                            .text_color(if msg.is_outgoing {
+                                theme.text_on_accent
+                            } else {
+                                theme.accent_signal_blue
+                            })
                             .child(reply.sender_name.clone()),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(theme.text_secondary)
+                            .text_color(if msg.is_outgoing {
+                                gpui::rgba(0xffffffcc)
+                            } else {
+                                theme.text_secondary
+                            })
                             .child(reply.preview_text.clone()),
                     ),
             );
@@ -2504,23 +2947,29 @@ impl SignalGpuiApp {
             }
             MessageBody::Picture(pic) => {
                 let img_path = self.controller.media.path_for(&pic.hash, pic.format);
-                let mut pic_col = div().flex().flex_col().gap_2();
+                let mut pic_col = div().flex().flex_col().gap_1p5();
                 if pic.view_once {
                     let label = if pic.viewed_at_ms.is_some() {
                         "Viewed"
                     } else {
-                        "1️⃣ View-Once Photo"
+                        "1  View-Once Photo"
                     };
                     let message_id = msg_id.clone();
                     let mut badge = div()
                         .id(("view-once", idx))
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .bg(theme.surface_2)
-                        .text_xs()
+                        .px_3()
+                        .py_2()
+                        .rounded_xl()
+                        .bg(if msg.is_outgoing {
+                            gpui::rgba(0x00000030)
+                        } else {
+                            gpui::rgb(0x22222A)
+                        })
+                        .text_sm()
                         .text_color(if pic.viewed_at_ms.is_some() {
                             theme.text_muted
+                        } else if msg.is_outgoing {
+                            theme.text_on_accent
                         } else {
                             theme.accent_signal_blue
                         })
@@ -2539,11 +2988,16 @@ impl SignalGpuiApp {
                     pic_col = pic_col.child(badge);
                 } else if img_path.is_file() {
                     let picture = pic.clone();
+                    let aspect_h = if pic.width > 0 {
+                        (300.0 * pic.height as f32 / pic.width as f32).clamp(140.0, 320.0)
+                    } else {
+                        180.0
+                    };
                     pic_col = pic_col.child(
                         img(img_path)
-                            .w(px(240.0))
-                            .h(px(135.0))
-                            .rounded_md()
+                            .w_full()
+                            .h(px(aspect_h))
+                            .rounded_t(px(18.0))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.open_lightbox(picture.clone());
@@ -2554,7 +3008,10 @@ impl SignalGpuiApp {
                 if let Some(caption) = &pic.caption {
                     pic_col = pic_col.child(
                         div()
-                            .text_sm()
+                            .px_3()
+                            .pt_2()
+                            .text_size(px(14.0))
+                            .line_height(px(20.0))
                             .text_color(if msg.is_outgoing {
                                 theme.text_on_accent
                             } else {
@@ -2563,141 +3020,270 @@ impl SignalGpuiApp {
                             .child(caption.clone()),
                     );
                 }
-                pic_col = pic_col.child(
-                    div()
-                        .text_xs()
-                        .text_color(if msg.is_outgoing {
-                            theme.text_on_accent
-                        } else {
-                            theme.text_secondary
-                        })
-                        .child(format!(
-                            "{} • {}×{} {}",
-                            pic.filename,
-                            pic.width,
-                            pic.height,
-                            pic.format.display_name()
-                        )),
-                );
                 bubble = bubble.child(pic_col);
             }
             MessageBody::Sticker(sticker) => {
-                let accent = Rgb::from_hex(&sticker.accent_hex)
-                    .map(to_gpui_color)
-                    .unwrap_or(theme.accent_signal_blue);
                 bubble = bubble.child(
                     div()
                         .flex()
-                        .flex_col()
                         .items_center()
-                        .gap_1()
-                        .px_4()
-                        .py_3()
-                        .rounded_xl()
-                        .bg(theme.surface_2)
-                        .border_1()
-                        .border_color(accent)
-                        .child(div().text_2xl().child(sticker.emoji.clone()))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.text_primary)
-                                .child(sticker.label.clone()),
-                        ),
+                        .justify_center()
+                        .px_2()
+                        .py_1()
+                        .text_size(px(68.0))
+                        .line_height(px(76.0))
+                        .child(sticker.emoji.clone()),
                 );
             }
             MessageBody::File(file) => {
                 bubble = bubble.child(
                     div()
                         .flex()
-                        .flex_col()
-                        .gap_1()
-                        .p_2()
-                        .rounded_md()
-                        .bg(theme.surface_2)
-                        .border_1()
-                        .border_color(theme.border_subtle)
+                        .items_center()
+                        .gap_2p5()
+                        .px_2()
+                        .py_1p5()
+                        .rounded_xl()
+                        .bg(if msg.is_outgoing {
+                            gpui::rgba(0x00000028)
+                        } else {
+                            gpui::rgb(0x22222A)
+                        })
                         .child(
                             div()
+                                .size(px(34.0))
+                                .rounded_full()
+                                .bg(if msg.is_outgoing {
+                                    gpui::rgba(0xffffff28)
+                                } else {
+                                    gpui::rgb(0x2C2C36)
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .text_sm()
-                                .text_color(theme.text_primary)
-                                .child(format!("📎 {}", file.filename)),
+                                .child("📎"),
                         )
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(theme.text_secondary)
-                                .child(format!("{} • {} bytes", file.mime_type, file.size_bytes)),
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(if msg.is_outgoing {
+                                            theme.text_on_accent
+                                        } else {
+                                            theme.text_primary
+                                        })
+                                        .child(file.filename.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(if msg.is_outgoing {
+                                            gpui::rgba(0xffffffb8)
+                                        } else {
+                                            theme.text_secondary
+                                        })
+                                        .child(format!("{} bytes", file.size_bytes)),
+                                ),
                         ),
                 );
             }
             MessageBody::VoiceNote(voice) => {
-                let mut voice_card = div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .p_2()
-                    .rounded_md()
-                    .bg(theme.surface_2)
-                    .border_1()
-                    .border_color(theme.border_subtle)
-                    .child(div().text_sm().child("🎤"))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.text_primary)
-                            .child(format!("{}s", voice.duration_secs)),
-                    );
-                let mut bars = div().flex().items_center().gap_1();
+                let mut bars = div().flex().items_center().gap(px(2.0));
                 let heights: Vec<u8> = if voice.waveform.is_empty() {
-                    (0..12).map(|idx| 3 + (idx * 5 % 9) as u8).collect()
+                    (0..24).map(|i| 4 + ((i * 11 + 5) % 16) as u8).collect()
                 } else {
-                    voice.waveform.iter().take(12).copied().collect()
+                    voice.waveform.iter().take(24).copied().collect()
                 };
                 for (bar_idx, height) in heights.into_iter().enumerate() {
                     bars = bars.child(
                         div()
-                            .id(("voice-bar", bar_idx))
-                            .w(px(2.0))
-                            .h(px(4.0 + (height % 12) as f32))
-                            .rounded_md()
-                            .bg(theme.accent_signal_blue),
+                            .id(("voice-bar", idx * 100 + bar_idx))
+                            .w(px(2.5))
+                            .h(px(6.0 + (height % 16) as f32))
+                            .rounded_full()
+                            .bg(if msg.is_outgoing {
+                                gpui::rgba(0xffffffe0)
+                            } else {
+                                theme.accent_signal_blue
+                            }),
                     );
                 }
-                voice_card = voice_card.child(bars);
-                bubble = bubble.child(voice_card);
+                let mins = voice.duration_secs / 60;
+                let secs = voice.duration_secs % 60;
+                bubble = bubble.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .py_0p5()
+                        .child(
+                            div()
+                                .size(px(36.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(if msg.is_outgoing {
+                                    gpui::rgba(0xffffff2c)
+                                } else {
+                                    theme.accent_signal_blue
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .pl(px(2.0))
+                                .child(mono_icon("icons/play.svg", px(15.0), theme.text_on_accent)),
+                        )
+                        .child(
+                            div().flex().flex_col().gap_1().child(bars).child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .line_height(px(14.0))
+                                    .text_color(if msg.is_outgoing {
+                                        gpui::rgba(0xffffffd0)
+                                    } else {
+                                        theme.text_secondary
+                                    })
+                                    .child(format!("{mins}:{secs:02}")),
+                            ),
+                        ),
+                );
             }
             MessageBody::Poll(poll) => {
+                let total_votes: usize = poll.options.iter().map(|o| o.voter_ids.len()).sum();
                 let title = if poll.closed {
-                    format!("📊 {} (closed)", poll.question)
+                    format!("{} (Ended)", poll.question)
                 } else {
-                    format!("📊 {}", poll.question)
+                    poll.question.clone()
                 };
-                let mut poll_card = div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .p_2()
-                    .rounded_md()
-                    .bg(theme.surface_2)
-                    .border_1()
-                    .border_color(theme.border_subtle)
-                    .child(div().text_sm().text_color(theme.text_primary).child(title));
+                let mut poll_card = div().flex().flex_col().gap_2().min_w(px(260.0)).child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_size(px(14.0))
+                                .line_height(px(20.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if msg.is_outgoing {
+                                    theme.text_on_accent
+                                } else {
+                                    theme.text_primary
+                                })
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(if msg.is_outgoing {
+                                    gpui::rgba(0xffffffb8)
+                                } else {
+                                    theme.text_secondary
+                                })
+                                .child(if poll.allow_multiple {
+                                    "Select one or more"
+                                } else {
+                                    "Select one"
+                                }),
+                        ),
+                );
                 for (option_index, option) in poll.options.iter().enumerate() {
                     let message_id = msg_id.clone();
+                    let voted = option
+                        .voter_ids
+                        .iter()
+                        .any(|id| id == &self.controller.self_contact.id);
+                    let pct = if total_votes > 0 {
+                        (option.voter_ids.len() as f32 / total_votes as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
                     let mut option_row = div()
                         .id(("poll-option", idx * 100 + option_index))
-                        .px_2()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
                         .py_1()
-                        .rounded_md()
-                        .bg(theme.surface_3)
-                        .text_xs()
-                        .text_color(theme.text_secondary)
-                        .child(format!(
-                            "{} ({} votes)",
-                            option.text,
-                            option.voter_ids.len()
-                        ));
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .size(px(16.0))
+                                                .rounded_full()
+                                                .border_2()
+                                                .border_color(if msg.is_outgoing {
+                                                    theme.text_on_accent
+                                                } else {
+                                                    theme.text_secondary
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .when(voted, |dot| {
+                                                    dot.child(
+                                                        div().size(px(8.0)).rounded_full().bg(
+                                                            if msg.is_outgoing {
+                                                                theme.text_on_accent
+                                                            } else {
+                                                                theme.accent_signal_blue
+                                                            },
+                                                        ),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(13.0))
+                                                .text_color(if msg.is_outgoing {
+                                                    theme.text_on_accent
+                                                } else {
+                                                    theme.text_primary
+                                                })
+                                                .child(option.text.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if msg.is_outgoing {
+                                            gpui::rgba(0xffffffd8)
+                                        } else {
+                                            theme.text_secondary
+                                        })
+                                        .child(format!("{}", option.voter_ids.len())),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(4.0))
+                                .rounded_full()
+                                .bg(if msg.is_outgoing {
+                                    gpui::rgba(0x00000033)
+                                } else {
+                                    gpui::rgb(0x2A2A32)
+                                })
+                                .child(div().h_full().w(gpui::relative(pct)).rounded_full().bg(
+                                    if msg.is_outgoing {
+                                        theme.text_on_accent
+                                    } else {
+                                        theme.accent_signal_blue
+                                    },
+                                )),
+                        );
                     if !poll.closed {
                         option_row = option_row.cursor_pointer().on_click(cx.listener(
                             move |this, _, _, cx| {
@@ -2715,12 +3301,15 @@ impl SignalGpuiApp {
                     poll_card = poll_card.child(
                         div()
                             .id(("close-poll", idx))
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .bg(theme.surface_3)
-                            .text_xs()
-                            .text_color(theme.text_secondary)
+                            .w_full()
+                            .pt_1()
+                            .border_t_1()
+                            .border_color(gpui::rgba(0xffffff24))
+                            .flex()
+                            .justify_center()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(gpui::rgba(0xffffffe8))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Err(err) = this.close_chat_poll(&message_id) {
@@ -2728,7 +3317,14 @@ impl SignalGpuiApp {
                                 }
                                 cx.notify();
                             }))
-                            .child("Close Poll"),
+                            .child(format!(
+                                "View votes ({})  ·  End poll",
+                                if total_votes == 1 {
+                                    "1 vote".to_string()
+                                } else {
+                                    format!("{total_votes} votes")
+                                }
+                            )),
                     );
                 }
                 bubble = bubble.child(poll_card);
@@ -2740,29 +3336,34 @@ impl SignalGpuiApp {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .p_2()
-                    .rounded_md()
-                    .bg(theme.surface_2)
-                    .border_1()
-                    .border_color(theme.border_subtle)
+                    .gap_0p5()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_lg()
+                    .bg(if msg.is_outgoing {
+                        gpui::rgba(0x00000033)
+                    } else {
+                        gpui::rgb(0x22222A)
+                    })
                     .child(
                         div()
                             .text_xs()
-                            .text_color(theme.accent_signal_blue)
+                            .text_color(if msg.is_outgoing {
+                                gpui::rgba(0xffffffcc)
+                            } else {
+                                theme.accent_signal_blue
+                            })
                             .child(preview.domain.clone()),
                     )
                     .child(
                         div()
-                            .text_sm()
-                            .text_color(theme.text_primary)
-                            .child(preview.title.clone()),
-                    )
-                    .child(
-                        div()
                             .text_xs()
-                            .text_color(theme.text_secondary)
-                            .child(preview.url.clone()),
+                            .text_color(if msg.is_outgoing {
+                                theme.text_on_accent
+                            } else {
+                                theme.text_primary
+                            })
+                            .child(preview.title.clone()),
                     ),
             );
         }
@@ -2770,184 +3371,312 @@ impl SignalGpuiApp {
         let timestamp = DateTime::<Utc>::from_timestamp_millis(msg.timestamp_ms)
             .map(|timestamp| timestamp.with_timezone(&Local).format("%H:%M").to_string())
             .unwrap_or_else(|| "--:--".to_string());
+        let receipt_icon_path = match msg.status {
+            DeliveryStatus::Read => "icons/check_read.svg",
+            DeliveryStatus::Delivered => "icons/check_delivered.svg",
+            _ => "icons/check_sent.svg",
+        };
+        let meta_color = if msg.is_outgoing && !is_sticker {
+            gpui::rgba(0xffffffcc)
+        } else {
+            theme.text_muted
+        };
         bubble = bubble.child(
             div()
                 .flex()
                 .items_center()
                 .justify_end()
                 .gap_1()
-                .text_xs()
-                .text_color(if msg.is_outgoing {
-                    theme.text_on_accent
-                } else {
-                    theme.text_muted
-                })
-                .when(msg.edited_at_ms.is_some(), |row| row.child("(edited)"))
-                .child(msg.status.glyph())
-                .child(timestamp),
-        );
-
-        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-        for r in &msg.reactions {
-            *counts.entry(r.emoji.clone()).or_insert(0) += 1;
-        }
-        let mut reactions_row = div().flex().items_center().gap_1();
-        for (r_idx, (emoji, count)) in counts.into_iter().enumerate() {
-            let label = if count > 1 {
-                format!("{emoji} {count}")
-            } else {
-                emoji.clone()
-            };
-            let target_id = msg_id.clone();
-            let emoji_clone = emoji.clone();
-            reactions_row = reactions_row.child(
-                div()
-                    .id(("rx", idx * 100 + r_idx))
-                    .px_2()
-                    .py_0p5()
-                    .rounded_lg()
-                    .bg(theme.surface_2)
-                    .border_1()
-                    .border_color(theme.border_subtle)
-                    .text_xs()
-                    .text_color(theme.text_primary)
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_reaction(&target_id, &emoji_clone);
-                        cx.notify();
-                    }))
-                    .child(label),
-            );
-        }
-
-        let open_rx_id = msg_id.clone();
-        reactions_row = reactions_row.child(
-            div()
-                .id(("add-rx", idx))
-                .px_2()
-                .py_0p5()
-                .rounded_lg()
-                .bg(theme.surface_1)
-                .border_1()
-                .border_color(theme.border_subtle)
-                .text_xs()
-                .text_color(theme.text_secondary)
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.controller.set_active_picker(ActivePicker::Reaction {
-                        message_id: open_rx_id.clone(),
-                    });
-                    cx.notify();
-                }))
-                .child("+"),
-        );
-
-        let reply_id = msg_id.clone();
-        reactions_row = reactions_row.child(
-            div()
-                .id(("reply", idx))
-                .px_1()
-                .text_xs()
-                .text_color(theme.text_secondary)
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Err(err) = this.controller.set_reply_target(&reply_id) {
-                        this.controller.status_banner = Some(err.to_string());
+                .when(is_picture, |r| r.px_3().pb_1p5())
+                .when(!is_picture, |r| r.px_0p5())
+                .text_size(px(11.0))
+                .line_height(px(14.0))
+                .text_color(meta_color)
+                .when(msg.edited_at_ms.is_some(), |row| row.child("Edited"))
+                .child(timestamp)
+                .when(msg.is_outgoing, |row| {
+                    let is_double =
+                        matches!(msg.status, DeliveryStatus::Read | DeliveryStatus::Delivered);
+                    let icon_color = if msg.is_outgoing && !is_sticker {
+                        gpui::rgb(0xE8F0FE)
                     } else {
-                        this.controller.active_picker = ActivePicker::None;
-                    }
-                    cx.notify();
-                }))
-                .child("↩"),
+                        theme.text_muted
+                    };
+                    row.child(if is_double {
+                        gpui::svg()
+                            .path(receipt_icon_path)
+                            .w(px(18.0))
+                            .h(px(12.0))
+                            .text_color(icon_color)
+                    } else {
+                        mono_icon(receipt_icon_path, px(13.0), icon_color)
+                    })
+                }),
         );
-        let forward_id = msg_id.clone();
-        reactions_row = reactions_row.child(
-            div()
-                .id(("forward", idx))
-                .px_1()
-                .text_xs()
-                .text_color(theme.text_secondary)
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.forward_message_id = Some(forward_id.clone());
-                    cx.notify();
-                }))
-                .child("↪"),
-        );
-        let pin_id = msg_id.clone();
-        reactions_row = reactions_row.child(
-            div()
-                .id(("pin-message", idx))
-                .px_1()
-                .text_xs()
-                .text_color(theme.text_secondary)
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Err(err) = this.pin_chat_message(&pin_id) {
-                        this.controller.status_banner = Some(err.to_string());
-                    }
-                    cx.notify();
-                }))
-                .child("📌"),
-        );
-        if msg.is_outgoing {
-            let edit_id = msg_id.clone();
-            reactions_row = reactions_row.child(
+
+        let group_name: SharedString = format!("msg-row-{idx}").into();
+        let open_rx_id = msg_id.clone();
+        let reply_id = msg_id.clone();
+        let menu_msg_id = msg_id.clone();
+
+        let hover_actions = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .when(!menu_open && !rx_picker_open, |el| {
+                el.invisible()
+                    .group_hover(group_name.clone(), |s| s.visible())
+            })
+            .child(
                 div()
-                    .id(("edit", idx))
-                    .px_1()
-                    .text_xs()
-                    .text_color(theme.text_secondary)
+                    .id(("add-rx", idx))
+                    .size(px(26.0))
+                    .rounded_full()
+                    .hover(|s| s.bg(gpui::rgb(0x22222C)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.start_editing_message(&edit_id);
+                        this.controller.set_active_picker(ActivePicker::Reaction {
+                            message_id: open_rx_id.clone(),
+                        });
+                        this.open_message_menu_id = None;
                         cx.notify();
                     }))
-                    .child("✎"),
-            );
-            let delete_id = msg_id.clone();
-            reactions_row = reactions_row.child(
+                    .child(mono_icon(
+                        "icons/heart_plus.svg",
+                        px(17.0),
+                        theme.text_secondary,
+                    )),
+            )
+            .child(
                 div()
-                    .id(("delete", idx))
-                    .px_1()
-                    .text_xs()
-                    .text_color(theme.danger)
+                    .id(("reply", idx))
+                    .size(px(26.0))
+                    .rounded_full()
+                    .hover(|s| s.bg(gpui::rgb(0x22222C)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Err(err) = this.controller.delete_message(&delete_id) {
+                        if let Err(err) = this.controller.set_reply_target(&reply_id) {
                             this.controller.status_banner = Some(err.to_string());
-                        } else if this.editing_message_id.as_deref() == Some(delete_id.as_str()) {
-                            this.cancel_edit();
+                        } else {
+                            this.controller.active_picker = ActivePicker::None;
+                            this.open_message_menu_id = None;
                         }
                         cx.notify();
                     }))
-                    .child("🗑"),
+                    .child(mono_icon("icons/reply.svg", px(15.0), theme.text_secondary)),
+            )
+            .child(
+                div()
+                    .id(("msg-more", idx))
+                    .size(px(26.0))
+                    .rounded_full()
+                    .hover(|s| s.bg(gpui::rgb(0x22222C)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.open_message_menu_id.as_deref() == Some(menu_msg_id.as_str()) {
+                            this.open_message_menu_id = None;
+                        } else {
+                            this.open_message_menu_id = Some(menu_msg_id.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .child(mono_icon("icons/more.svg", px(15.0), theme.text_secondary)),
             );
+
+        let bubble_with_hover = if msg.is_outgoing {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(hover_actions)
+                .child(bubble)
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(bubble)
+                .child(hover_actions)
+        };
+
+        let mut stack = div().flex().flex_col().child(bubble_with_hover);
+
+        if !msg.reactions.is_empty() {
+            let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+            for r in &msg.reactions {
+                *counts.entry(r.emoji.clone()).or_insert(0) += 1;
+            }
+            let mut reactions_row = div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .mt(px(-10.0))
+                .mx_2()
+                .when(msg.is_outgoing, |r| r.justify_start().pl(px(94.0)))
+                .when(!msg.is_outgoing, |r| r.justify_start());
+            for (r_idx, (emoji, count)) in counts.into_iter().enumerate() {
+                let label = if count > 1 {
+                    format!("{emoji} {count}")
+                } else {
+                    emoji.clone()
+                };
+                let target_id = msg_id.clone();
+                let emoji_clone = emoji.clone();
+                reactions_row = reactions_row.child(
+                    div()
+                        .id(("rx", idx * 100 + r_idx))
+                        .h(px(22.0))
+                        .min_w(px(28.0))
+                        .px_2()
+                        .rounded_full()
+                        .bg(gpui::rgb(0x1E1E26))
+                        .border_2()
+                        .border_color(theme.canvas)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .text_color(theme.text_primary)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_reaction(&target_id, &emoji_clone);
+                            cx.notify();
+                        }))
+                        .child(label),
+                );
+            }
+            stack = stack.child(reactions_row);
         }
 
-        let mut stack = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(bubble)
-            .child(reactions_row);
+        if menu_open {
+            let forward_id = msg_id.clone();
+            let pin_id = msg_id.clone();
+            let mut menu = div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .rounded_xl()
+                .bg(gpui::rgb(0x14141A))
+                .border_1()
+                .border_color(gpui::rgb(0x262630))
+                .when(msg.is_outgoing, |m| m.self_end())
+                .child(
+                    div()
+                        .id(("forward", idx))
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .hover(|s| s.bg(gpui::rgb(0x22222C)))
+                        .text_xs()
+                        .text_color(theme.text_primary)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.forward_message_id = Some(forward_id.clone());
+                            this.open_message_menu_id = None;
+                            cx.notify();
+                        }))
+                        .child("Forward"),
+                )
+                .child(
+                    div()
+                        .id(("pin-message", idx))
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .hover(|s| s.bg(gpui::rgb(0x22222C)))
+                        .text_xs()
+                        .text_color(theme.text_primary)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Err(err) = this.pin_chat_message(&pin_id) {
+                                this.controller.status_banner = Some(err.to_string());
+                            }
+                            this.open_message_menu_id = None;
+                            cx.notify();
+                        }))
+                        .child("Pin"),
+                );
+            if msg.is_outgoing {
+                let edit_id = msg_id.clone();
+                let delete_id = msg_id.clone();
+                menu = menu
+                    .child(
+                        div()
+                            .id(("edit", idx))
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .hover(|s| s.bg(gpui::rgb(0x22222C)))
+                            .text_xs()
+                            .text_color(theme.text_primary)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.start_editing_message(&edit_id);
+                                this.open_message_menu_id = None;
+                                cx.notify();
+                            }))
+                            .child("Edit"),
+                    )
+                    .child(
+                        div()
+                            .id(("delete", idx))
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .hover(|s| s.bg(gpui::rgb(0x2A1619)))
+                            .text_xs()
+                            .text_color(theme.danger)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Err(err) = this.controller.delete_message(&delete_id) {
+                                    this.controller.status_banner = Some(err.to_string());
+                                } else if this.editing_message_id.as_deref()
+                                    == Some(delete_id.as_str())
+                                {
+                                    this.cancel_edit();
+                                }
+                                this.open_message_menu_id = None;
+                                cx.notify();
+                            }))
+                            .child("Delete"),
+                    );
+            }
+            stack = stack.child(menu);
+        }
 
-        if matches!(&self.controller.active_picker, ActivePicker::Reaction { message_id } if message_id == &msg_id)
-        {
-            let mut quick_bar = div().flex().gap_1();
+        if rx_picker_open {
+            let mut quick_bar = div()
+                .flex()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .rounded_full()
+                .bg(gpui::rgb(0x16161E))
+                .border_1()
+                .border_color(gpui::rgb(0x2A2A36))
+                .when(msg.is_outgoing, |el| el.self_end());
             for (q_idx, emoji) in QUICK_REACTIONS.iter().enumerate() {
                 let target_id = msg_id.clone();
                 let emoji_str = (*emoji).to_string();
                 quick_bar = quick_bar.child(
                     div()
                         .id(("qrx", idx * 100 + q_idx))
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .bg(theme.surface_2)
-                        .border_1()
-                        .border_color(theme.border_strong)
-                        .text_sm()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_full()
+                        .hover(|s| s.bg(gpui::rgb(0x262632)))
+                        .text_base()
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.toggle_reaction(&target_id, &emoji_str);
@@ -2965,10 +3694,10 @@ impl SignalGpuiApp {
                 .flex_col()
                 .gap_1()
                 .p_2()
-                .rounded_md()
-                .bg(theme.surface_1)
+                .rounded_xl()
+                .bg(gpui::rgb(0x14141A))
                 .border_1()
-                .border_color(theme.border_subtle)
+                .border_color(gpui::rgb(0x262630))
                 .child(
                     div()
                         .text_xs()
@@ -2991,7 +3720,8 @@ impl SignalGpuiApp {
                                 .px_2()
                                 .py_1()
                                 .rounded_md()
-                                .bg(theme.surface_2)
+                                .bg(gpui::rgb(0x1D1D25))
+                                .hover(|s| s.bg(gpui::rgb(0x282834)))
                                 .text_xs()
                                 .text_color(theme.text_primary)
                                 .cursor_pointer()
@@ -3020,7 +3750,7 @@ impl SignalGpuiApp {
             stack = stack.child(picker);
         }
 
-        let wrapper = div().w_full().flex();
+        let wrapper = div().w_full().flex().group(group_name);
         if msg.is_outgoing {
             wrapper.justify_end().child(stack)
         } else {
@@ -3266,53 +3996,80 @@ impl SignalGpuiApp {
 
 impl Render for SignalGpuiApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.needs_scroll_bottom {
+            self.feed_scroll_handle.scroll_to_bottom();
+            self.needs_scroll_bottom = false;
+        }
         let theme = self.amoled_theme();
         let active_chat = self.controller.active_chat().ok().flatten();
+        let active_is_group = active_chat.as_ref().is_some_and(Chat::is_group);
         let messages = self.controller.active_messages().unwrap_or_default();
 
         let header = div()
             .w_full()
+            .h(px(52.0))
             .flex()
             .items_center()
             .justify_between()
             .px_4()
-            .py_3()
-            .bg(theme.surface_1)
+            .bg(theme.canvas)
             .border_b_1()
-            .border_color(theme.border_subtle)
+            .border_color(gpui::rgb(0x161618))
             .child(match active_chat {
                 Some(chat) => {
-                    let is_group = chat.is_group();
+                    let avatar_color = Rgb::from_hex(&chat.avatar_hex)
+                        .map(to_gpui_color)
+                        .unwrap_or(theme.accent_signal_blue);
                     let typing = self.typing_subtitle();
-                    let subtitle = typing.clone().unwrap_or_else(|| {
-                        format!(
-                            "{} • {}",
-                            if is_group {
-                                "Encrypted Group"
-                            } else {
-                                "Encrypted Direct Chat"
-                            },
-                            self.controller.service.backend_name()
-                        )
+                    let timer_subtitle = chat.disappearing_timer_secs.map(|secs| match secs {
+                        30 => "Disappearing messages: 30s".to_string(),
+                        300 => "Disappearing messages: 5m".to_string(),
+                        3600 => "Disappearing messages: 1h".to_string(),
+                        other => format!("Disappearing messages: {other}s"),
                     });
+                    let subtitle = typing.clone().or(timer_subtitle);
                     div()
                         .flex()
-                        .flex_col()
+                        .items_center()
+                        .gap_3()
                         .child(
                             div()
-                                .text_base()
-                                .text_color(theme.text_primary)
-                                .child(chat.title),
+                                .size(px(32.0))
+                                .rounded_full()
+                                .bg(avatar_color)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text_on_accent)
+                                .child(chat.initials()),
                         )
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(if typing.is_some() {
-                                    theme.accent_signal_blue
-                                } else {
-                                    theme.text_secondary
-                                })
-                                .child(subtitle),
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(px(16.0))
+                                        .line_height(px(20.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme.text_primary)
+                                        .child(chat.title),
+                                )
+                                .when_some(subtitle, |col, sub| {
+                                    col.child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .line_height(px(14.0))
+                                            .text_color(if typing.is_some() {
+                                                theme.accent_signal_blue
+                                            } else {
+                                                theme.text_secondary
+                                            })
+                                            .child(sub),
+                                    )
+                                }),
                         )
                 }
                 None => div()
@@ -3324,24 +4081,51 @@ impl Render for SignalGpuiApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_3()
+                    .child(
+                        div()
+                            .id("header-video-call")
+                            .size(px(32.0))
+                            .rounded_full()
+                            .hover(|s| s.bg(gpui::rgb(0x1B1B22)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller.status_banner =
+                                    Some("Video calls require a linked presage device".into());
+                                cx.notify();
+                            }))
+                            .child(mono_icon("icons/video.svg", px(20.0), theme.text_primary)),
+                    )
+                    .child(
+                        div()
+                            .id("header-audio-call")
+                            .size(px(32.0))
+                            .rounded_full()
+                            .hover(|s| s.bg(gpui::rgb(0x1B1B22)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller.status_banner =
+                                    Some("Audio calls require a linked presage device".into());
+                                cx.notify();
+                            }))
+                            .child(mono_icon("icons/calls.svg", px(18.0), theme.text_primary)),
+                    )
                     .child(
                         div()
                             .id("toggle-in-chat-search")
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .bg(if self.in_chat_search_open {
-                                theme.accent_signal_blue
-                            } else {
-                                theme.surface_2
-                            })
-                            .text_xs()
-                            .text_color(if self.in_chat_search_open {
-                                theme.text_on_accent
-                            } else {
-                                theme.text_secondary
-                            })
+                            .size(px(32.0))
+                            .rounded_full()
+                            .when(self.in_chat_search_open, |el| el.bg(gpui::rgb(0x1E1E28)))
+                            .hover(|s| s.bg(gpui::rgb(0x1B1B22)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.in_chat_search_open = !this.in_chat_search_open;
@@ -3349,52 +4133,20 @@ impl Render for SignalGpuiApp {
                                 this.search_focused = false;
                                 cx.notify();
                             }))
-                            .child("🔍"),
-                    )
-                    .child(
-                        div()
-                            .id("toggle-media-drawer")
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .bg(if self.media_drawer_open {
-                                theme.accent_signal_blue
-                            } else {
-                                theme.surface_2
-                            })
-                            .text_xs()
-                            .text_color(if self.media_drawer_open {
-                                theme.text_on_accent
-                            } else {
-                                theme.text_secondary
-                            })
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.media_drawer_open = !this.media_drawer_open;
-                                if this.media_drawer_open {
-                                    this.chat_info_open = false;
-                                }
-                                cx.notify();
-                            }))
-                            .child("🖼"),
+                            .child(mono_icon("icons/search.svg", px(18.0), theme.text_primary)),
                     )
                     .child(
                         div()
                             .id("toggle-chat-info")
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .bg(if self.chat_info_open {
-                                theme.accent_signal_blue
-                            } else {
-                                theme.surface_2
+                            .size(px(32.0))
+                            .rounded_full()
+                            .when(self.chat_info_open || self.media_drawer_open, |el| {
+                                el.bg(gpui::rgb(0x1E1E28))
                             })
-                            .text_xs()
-                            .text_color(if self.chat_info_open {
-                                theme.text_on_accent
-                            } else {
-                                theme.text_secondary
-                            })
+                            .hover(|s| s.bg(gpui::rgb(0x1B1B22)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.chat_info_open = !this.chat_info_open;
@@ -3403,96 +4155,11 @@ impl Render for SignalGpuiApp {
                                 }
                                 cx.notify();
                             }))
-                            .child("ℹ"),
-                    )
-                    .child({
-                        let timer_secs = self
-                            .controller
-                            .active_chat()
-                            .ok()
-                            .flatten()
-                            .and_then(|chat| chat.disappearing_timer_secs);
-                        let label = match timer_secs {
-                            Some(30) => "⏱ 30s",
-                            Some(300) => "⏱ 5m",
-                            Some(3600) => "⏱ 1h",
-                            Some(_) => "timer",
-                            None => "⏱ Off",
-                        };
-                        div()
-                            .id("cycle-disappearing")
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .bg(if timer_secs.is_some() {
-                                theme.surface_3
-                            } else {
-                                theme.surface_2
-                            })
-                            .text_xs()
-                            .text_color(if timer_secs.is_some() {
-                                theme.accent_signal_blue
-                            } else {
-                                theme.text_secondary
-                            })
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cycle_disappearing_timer();
-                                cx.notify();
-                            }))
-                            .child(
-                                if let Some(secs) =
-                                    timer_secs.filter(|secs| !matches!(*secs, 30 | 300 | 3600))
-                                {
-                                    format!("⏱ {secs}s")
-                                } else {
-                                    label.to_string()
-                                },
-                            )
-                    })
-                    .child(
-                        div()
-                            .id("toggle-read-receipts")
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .bg(theme.surface_2)
-                            .text_xs()
-                            .text_color(if self.controller.read_receipts_enabled {
-                                theme.accent_signal_blue
-                            } else {
-                                theme.text_secondary
-                            })
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_read_receipts();
-                                cx.notify();
-                            }))
-                            .child(if self.controller.read_receipts_enabled {
-                                "✓✓ On"
-                            } else {
-                                "✓✓ Off"
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.accent_signal_blue)
-                            .child("🔒 E2EE"),
+                            .child(mono_icon("icons/more.svg", px(20.0), theme.text_primary)),
                     ),
             );
 
-        let mut feed = div()
-            .flex_1()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_4()
-            .bg(theme.canvas)
-            .overflow_hidden();
-
-        for (idx, msg) in messages
+        let filtered_messages: Vec<CoreMessage> = messages
             .into_iter()
             .filter(|message| {
                 self.in_chat_search_query.trim().is_empty()
@@ -3502,9 +4169,87 @@ impl Render for SignalGpuiApp {
                         .to_lowercase()
                         .contains(&self.in_chat_search_query.to_lowercase())
             })
-            .enumerate()
-        {
-            feed = feed.child(self.render_message_bubble(idx, msg, theme, cx));
+            .collect();
+
+        let mut feed = div()
+            .id("message-feed")
+            .track_scroll(&self.feed_scroll_handle)
+            .flex_1()
+            .w_full()
+            .flex()
+            .flex_col()
+            .px_6()
+            .pt_4()
+            .pb_5()
+            .bg(theme.canvas)
+            .overflow_y_scroll();
+
+        let today = Local::now().date_naive();
+        let mut last_date = None;
+
+        for idx in 0..filtered_messages.len() {
+            let msg = &filtered_messages[idx];
+            let msg_date = DateTime::<Utc>::from_timestamp_millis(msg.timestamp_ms)
+                .map(|ts| ts.with_timezone(&Local).date_naive());
+            let date_changed = msg_date.is_some() && msg_date != last_date;
+            if date_changed {
+                last_date = msg_date;
+                let date_label = match msg_date {
+                    Some(d) if d == today => "Today".to_string(),
+                    Some(d) if d.succ_opt() == Some(today) => "Yesterday".to_string(),
+                    Some(d) => d.format("%b %e, %Y").to_string(),
+                    None => String::new(),
+                };
+                if !date_label.is_empty() {
+                    feed = feed.child(
+                        div().w_full().flex().justify_center().pt_2().pb_5().child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.text_secondary)
+                                .child(date_label),
+                        ),
+                    );
+                }
+            }
+
+            let is_standalone_kind =
+                |m: &CoreMessage| matches!(m.body, MessageBody::Sticker(_) | MessageBody::Poll(_));
+            let prev_same_sender = !date_changed
+                && idx > 0
+                && !is_standalone_kind(msg)
+                && !is_standalone_kind(&filtered_messages[idx - 1])
+                && filtered_messages[idx - 1].is_outgoing == msg.is_outgoing
+                && filtered_messages[idx - 1].sender_id == msg.sender_id
+                && (msg.timestamp_ms - filtered_messages[idx - 1].timestamp_ms).abs() <= 120_000
+                && filtered_messages[idx - 1].reactions.is_empty();
+            let next_same_sender = idx + 1 < filtered_messages.len()
+                && !is_standalone_kind(msg)
+                && !is_standalone_kind(&filtered_messages[idx + 1])
+                && filtered_messages[idx + 1].is_outgoing == msg.is_outgoing
+                && filtered_messages[idx + 1].sender_id == msg.sender_id
+                && (filtered_messages[idx + 1].timestamp_ms - msg.timestamp_ms).abs() <= 120_000
+                && msg.reactions.is_empty();
+
+            let row_margin = if prev_same_sender {
+                px(2.0)
+            } else if idx == 0 {
+                px(0.0)
+            } else {
+                px(10.0)
+            };
+
+            feed = feed.child(div().mt(row_margin).child(self.render_message_bubble(
+                idx,
+                msg.clone(),
+                BubbleContext {
+                    is_group: active_is_group,
+                    prev_same_sender,
+                    next_same_sender,
+                },
+                theme,
+                cx,
+            )));
         }
 
         let mut main_pane = div()
@@ -3708,11 +4453,132 @@ impl Render for SignalGpuiApp {
             );
         }
 
+        if self.attach_menu_open {
+            main_pane = main_pane.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .py_2()
+                    .bg(gpui::rgb(0x111116))
+                    .border_t_1()
+                    .border_color(gpui::rgb(0x1C1C24))
+                    .child(
+                        div()
+                            .id("btn-attach-pic")
+                            .px_3()
+                            .py_1p5()
+                            .rounded_full()
+                            .bg(gpui::rgb(0x1B1B24))
+                            .hover(|s| s.bg(gpui::rgb(0x252530)))
+                            .text_xs()
+                            .text_color(theme.text_primary)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.attach_menu_open = false;
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"])
+                                    .pick_file()
+                                {
+                                    this.attach_picture_from_path(&path);
+                                }
+                                cx.notify();
+                            }))
+                            .child("📷  Photo"),
+                    )
+                    .child(
+                        div()
+                            .id("toggle-view-once")
+                            .px_3()
+                            .py_1p5()
+                            .rounded_full()
+                            .bg(gpui::rgb(0x1B1B24))
+                            .hover(|s| s.bg(gpui::rgb(0x252530)))
+                            .text_xs()
+                            .text_color(theme.text_primary)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.attach_menu_open = false;
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"])
+                                    .pick_file()
+                                {
+                                    this.attach_view_once_picture_from_path(&path);
+                                }
+                                cx.notify();
+                            }))
+                            .child("1  View-Once Photo"),
+                    )
+                    .child(
+                        div()
+                            .id("btn-attach-file")
+                            .px_3()
+                            .py_1p5()
+                            .rounded_full()
+                            .bg(gpui::rgb(0x1B1B24))
+                            .hover(|s| s.bg(gpui::rgb(0x252530)))
+                            .text_xs()
+                            .text_color(theme.text_primary)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.attach_menu_open = false;
+                                if let Some(path) = rfd::FileDialog::new().pick_file() {
+                                    this.send_file_attachment(&path);
+                                }
+                                cx.notify();
+                            }))
+                            .child("📎  File"),
+                    )
+                    .child(
+                        div()
+                            .id("toggle-poll-creator")
+                            .px_3()
+                            .py_1p5()
+                            .rounded_full()
+                            .bg(gpui::rgb(0x1B1B24))
+                            .hover(|s| s.bg(gpui::rgb(0x252530)))
+                            .text_xs()
+                            .text_color(theme.text_primary)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.attach_menu_open = false;
+                                this.poll_creator_open = !this.poll_creator_open;
+                                this.form_focus = None;
+                                cx.notify();
+                            }))
+                            .child("📊  Poll"),
+                    )
+                    .child(
+                        div()
+                            .id("btn-sticker-picker")
+                            .px_3()
+                            .py_1p5()
+                            .rounded_full()
+                            .bg(gpui::rgb(0x1B1B24))
+                            .hover(|s| s.bg(gpui::rgb(0x252530)))
+                            .text_xs()
+                            .text_color(theme.text_primary)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.attach_menu_open = false;
+                                this.controller.set_active_picker(ActivePicker::Sticker);
+                                cx.notify();
+                            }))
+                            .child("🏷  Stickers"),
+                    ),
+            );
+        }
+
         let composer_display: SharedString = if self.controller.composer_text.is_empty() {
-            "Type a Signal message (Enter to send)...".into()
+            "Message".into()
         } else {
             self.controller.composer_text.clone().into()
         };
+        let has_sendable = !self.controller.composer_text.trim().is_empty()
+            || self.controller.pending_picture.is_some();
+        let composer_focused = !self.search_focused && self.form_focus.is_none();
 
         let composer = div()
             .w_full()
@@ -3720,163 +4586,46 @@ impl Render for SignalGpuiApp {
             .items_center()
             .gap_2()
             .px_4()
-            .py_3()
-            .bg(theme.surface_2)
-            .border_t_1()
-            .border_color(theme.border_subtle)
-            .child(
-                div()
-                    .id("btn-attach-file")
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(theme.surface_3)
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(path) = rfd::FileDialog::new().pick_file() {
-                            this.send_file_attachment(&path);
-                        }
-                        cx.notify();
-                    }))
-                    .child("📎"),
-            )
-            .child(
-                div()
-                    .id("btn-voice-note")
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(theme.surface_3)
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.send_quick_voice_note();
-                        cx.notify();
-                    }))
-                    .child("🎤"),
-            )
-            .child(
-                div()
-                    .id("btn-attach-pic")
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(theme.surface_3)
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"])
-                            .pick_file()
-                        {
-                            if this.view_once_enabled {
-                                this.attach_view_once_picture_from_path(&path);
-                            } else {
-                                this.attach_picture_from_path(&path);
-                            }
-                        }
-                        cx.notify();
-                    }))
-                    .child("📷"),
-            )
-            .child(
-                div()
-                    .id("toggle-view-once")
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(if self.view_once_enabled {
-                        theme.accent_signal_blue
-                    } else {
-                        theme.surface_3
-                    })
-                    .text_xs()
-                    .text_color(if self.view_once_enabled {
-                        theme.text_on_accent
-                    } else {
-                        theme.text_secondary
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.view_once_enabled = !this.view_once_enabled;
-                        cx.notify();
-                    }))
-                    .child("1️⃣"),
-            )
-            .child(
-                div()
-                    .id("toggle-poll-creator")
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(if self.poll_creator_open {
-                        theme.accent_signal_blue
-                    } else {
-                        theme.surface_3
-                    })
-                    .text_xs()
-                    .text_color(if self.poll_creator_open {
-                        theme.text_on_accent
-                    } else {
-                        theme.text_secondary
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.poll_creator_open = !this.poll_creator_open;
-                        this.form_focus = None;
-                        cx.notify();
-                    }))
-                    .child("📊"),
-            )
+            .py(px(10.0))
+            .bg(theme.canvas)
             .child(
                 div()
                     .id("btn-emoji-picker")
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(if self.controller.active_picker == ActivePicker::Emoji {
-                        theme.accent_signal_blue
-                    } else {
-                        theme.surface_3
-                    })
+                    .size(px(34.0))
+                    .rounded_full()
+                    .hover(|s| s.bg(gpui::rgb(0x181820)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.attach_menu_open = false;
                         this.controller.set_active_picker(ActivePicker::Emoji);
                         cx.notify();
                     }))
-                    .child("😀"),
-            )
-            .child(
-                div()
-                    .id("btn-sticker-picker")
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(if self.controller.active_picker == ActivePicker::Sticker {
-                        theme.accent_signal_blue
-                    } else {
-                        theme.surface_3
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.controller.set_active_picker(ActivePicker::Sticker);
-                        cx.notify();
-                    }))
-                    .child("🏷️"),
+                    .child(mono_icon(
+                        "icons/smile.svg",
+                        px(20.0),
+                        if self.controller.active_picker == ActivePicker::Emoji {
+                            theme.accent_signal_blue
+                        } else {
+                            theme.text_secondary
+                        },
+                    )),
             )
             .child(
                 div()
                     .id("composer-input")
                     .flex_1()
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .bg(theme.surface_1)
-                    .border_1()
-                    .border_color(if !self.search_focused {
-                        theme.border_strong
-                    } else {
-                        theme.border_subtle
-                    })
-                    .text_sm()
+                    .min_h(px(36.0))
+                    .px_3p5()
+                    .py_1p5()
+                    .rounded(px(18.0))
+                    .bg(gpui::rgb(0x18181D))
+                    .flex()
+                    .items_center()
+                    .text_size(px(14.0))
+                    .line_height(px(20.0))
                     .text_color(if self.controller.composer_text.is_empty() {
                         theme.text_muted
                     } else {
@@ -3885,31 +4634,100 @@ impl Render for SignalGpuiApp {
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.search_focused = false;
+                        this.form_focus = None;
                         cx.notify();
                     }))
                     .child({
-                        let mut input = div().flex().items_center().child(composer_display);
-                        if !self.search_focused {
-                            input = input.child(div().text_color(theme.text_muted).child("|"));
+                        let mut input = div().flex().items_center();
+                        if composer_focused && self.controller.composer_text.is_empty() {
+                            input = input.child(
+                                div()
+                                    .w(px(1.5))
+                                    .h(px(16.0))
+                                    .mr(px(1.0))
+                                    .bg(theme.accent_signal_blue),
+                            );
+                        }
+                        input = input.child(composer_display);
+                        if composer_focused && !self.controller.composer_text.is_empty() {
+                            input = input.child(
+                                div()
+                                    .w(px(1.5))
+                                    .h(px(16.0))
+                                    .ml(px(1.0))
+                                    .bg(theme.accent_signal_blue),
+                            );
                         }
                         input
                     }),
             )
-            .child(
+            .child(if has_sendable {
                 div()
                     .id("btn-send")
-                    .px_4()
-                    .py_2()
-                    .rounded_md()
+                    .size(px(34.0))
+                    .rounded_full()
                     .bg(theme.accent_signal_blue)
-                    .text_sm()
-                    .text_color(theme.text_on_accent)
+                    .hover(|s| s.bg(theme.accent_signal_blue_hover))
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.send_composer();
                         cx.notify();
                     }))
-                    .child("Send"),
+                    .child(mono_icon("icons/send.svg", px(17.0), theme.text_on_accent))
+            } else {
+                div()
+                    .id("btn-voice-note")
+                    .size(px(34.0))
+                    .rounded_full()
+                    .hover(|s| s.bg(gpui::rgb(0x181820)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.send_quick_voice_note();
+                        cx.notify();
+                    }))
+                    .child(mono_icon("icons/mic.svg", px(20.0), theme.text_secondary))
+            })
+            .child(
+                div()
+                    .id("btn-attach-menu")
+                    .size(px(34.0))
+                    .rounded_full()
+                    .bg(if self.attach_menu_open {
+                        theme.accent_signal_blue
+                    } else {
+                        theme.canvas
+                    })
+                    .hover(|s| {
+                        s.bg(if self.attach_menu_open {
+                            theme.accent_signal_blue_hover
+                        } else {
+                            gpui::rgb(0x181820)
+                        })
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.attach_menu_open = !this.attach_menu_open;
+                        this.controller.active_picker = ActivePicker::None;
+                        cx.notify();
+                    }))
+                    .child(mono_icon(
+                        "icons/plus.svg",
+                        px(20.0),
+                        if self.attach_menu_open {
+                            theme.text_on_accent
+                        } else {
+                            theme.text_secondary
+                        },
+                    )),
             );
 
         main_pane = main_pane.child(composer);
@@ -3920,6 +4738,7 @@ impl Render for SignalGpuiApp {
             .bg(theme.canvas)
             .text_color(theme.text_primary)
             .on_key_down(cx.listener(Self::handle_key_down))
+            .child(self.render_nav_rail(theme, cx))
             .child(self.render_sidebar(theme, cx))
             .child(main_pane);
 
@@ -4020,38 +4839,6 @@ fn filter_chats(chats: Vec<Chat>, unread_only: bool) -> Vec<Chat> {
     };
     chats.sort_by_key(|chat| !chat.pinned);
     chats
-}
-
-fn filter_tab(
-    id: &'static str,
-    label: String,
-    active: bool,
-    theme: GpuiAmoledTheme,
-    cx: &mut Context<SignalGpuiApp>,
-    filter: ChatFilter,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .px_2()
-        .py_1()
-        .rounded_md()
-        .bg(if active {
-            theme.accent_signal_blue
-        } else {
-            theme.surface_3
-        })
-        .text_xs()
-        .text_color(if active {
-            theme.text_on_accent
-        } else {
-            theme.text_secondary
-        })
-        .cursor_pointer()
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.chat_filter = filter;
-            cx.notify();
-        }))
-        .child(label)
 }
 
 #[cfg(test)]

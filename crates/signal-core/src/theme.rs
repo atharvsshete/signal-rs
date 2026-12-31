@@ -193,7 +193,7 @@ impl AmoledPalette {
             accent_signal_blue_hover: Rgb::new(0x3B, 0x7A, 0xF5),
             text_primary: Rgb::new(0xF5, 0xF7, 0xFA),
             text_secondary: Rgb::new(0xA4, 0xAA, 0xB8),
-            text_muted: Rgb::new(0x76, 0x7D, 0x8C),
+            text_muted: Rgb::new(0x92, 0x99, 0xA8),
             text_on_accent: Rgb::new(0xFF, 0xFF, 0xFF),
             bubble_outgoing: Rgb::new(0x2C, 0x6B, 0xED),
             bubble_incoming: Rgb::new(0x14, 0x14, 0x18),

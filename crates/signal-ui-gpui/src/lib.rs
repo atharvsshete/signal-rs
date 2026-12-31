@@ -1,13 +1,15 @@
 pub mod app;
+pub mod icons;
 pub mod theme;
 
 use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
 use gpui_platform::application;
 
 use crate::app::SignalGpuiApp;
+use crate::icons::SignalIcons;
 
 pub fn run() {
-    application().run(|cx: &mut App| {
+    application().with_assets(SignalIcons).run(|cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1100.0), px(740.0)), cx);
         let task = cx.open_window(
             WindowOptions {
