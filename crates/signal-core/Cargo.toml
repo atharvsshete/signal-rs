@@ -1,0 +1,21 @@
+[package]
+name = "signal-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Shared core for signal-rs: domain models, SQLite+FTS5 store, media, stickers, emojis, AMOLED theme, and UI-agnostic controller"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+sha2.workspace = true
+rusqlite.workspace = true
+image.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,586 @@
+use std::path::Path;
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::error::{CoreError, CoreResult};
+use crate::models::{
+    Chat, ChatKind, Contact, DeliveryStatus, Message, MessageBody, Reaction, SearchHit,
+};
+
+pub struct LocalStore {
+    conn: Connection,
+}
+
+impl LocalStore {
+    pub fn open(path: impl AsRef<Path>) -> CoreResult<Self> {
+        let conn = Connection::open(path)?;
+        let store = Self { conn };
+        store.init_schema()?;
+        Ok(store)
+    }
+
+    pub fn open_in_memory() -> CoreResult<Self> {
+        let conn = Connection::open_in_memory()?;
+        let store = Self { conn };
+        store.init_schema()?;
+        Ok(store)
+    }
+
+    fn init_schema(&self) -> CoreResult<()> {
+        self.conn.execute_batch(
+            "
+            PRAGMA foreign_keys = ON;
+            PRAGMA journal_mode = WAL;
+
+            CREATE TABLE IF NOT EXISTS contacts (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                phone_number TEXT,
+                avatar_hex TEXT NOT NULL,
+                is_self INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS chats (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                kind_json TEXT NOT NULL,
+                unread_count INTEGER NOT NULL DEFAULT 0,
+                last_message_preview TEXT,
+                last_message_at INTEGER,
+                avatar_hex TEXT NOT NULL,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                muted INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS messages (
+                id TEXT PRIMARY KEY,
+                chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+                sender_id TEXT NOT NULL,
+                sender_name TEXT NOT NULL,
+                timestamp_ms INTEGER NOT NULL,
+                body_kind TEXT NOT NULL,
+                body_json TEXT NOT NULL,
+                searchable_text TEXT NOT NULL,
+                status TEXT NOT NULL,
+                is_outgoing INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_messages_chat_time
+                ON messages(chat_id, timestamp_ms ASC, id ASC);
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                message_id UNINDEXED,
+                chat_id UNINDEXED,
+                sender_name,
+                content
+            );
+
+            CREATE TABLE IF NOT EXISTS reactions (
+                message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                emoji TEXT NOT NULL,
+                sender_id TEXT NOT NULL,
+                timestamp_ms INTEGER NOT NULL,
+                PRIMARY KEY (message_id, emoji, sender_id)
+            );
+            ",
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_contact(&self, contact: &Contact) -> CoreResult<()> {
+        self.conn.execute(
+            "INSERT INTO contacts (id, name, phone_number, avatar_hex, is_self)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                phone_number = excluded.phone_number,
+                avatar_hex = excluded.avatar_hex,
+                is_self = excluded.is_self",
+            params![
+                contact.id,
+                contact.name,
+                contact.phone_number,
+                contact.avatar_hex,
+                i32::from(contact.is_self),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_contacts(&self) -> CoreResult<Vec<Contact>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, phone_number, avatar_hex, is_self FROM contacts ORDER BY name ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(Contact {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                phone_number: row.get(2)?,
+                avatar_hex: row.get(3)?,
+                is_self: row.get::<_, i32>(4)? != 0,
+            })
+        })?;
+        let mut contacts = Vec::new();
+        for row in rows {
+            contacts.push(row?);
+        }
+        Ok(contacts)
+    }
+
+    pub fn upsert_chat(&self, chat: &Chat) -> CoreResult<()> {
+        let kind_json = serde_json::to_string(&chat.kind)?;
+        self.conn.execute(
+            "INSERT INTO chats (id, title, kind_json, unread_count, last_message_preview, last_message_at, avatar_hex, pinned, muted)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                kind_json = excluded.kind_json,
+                unread_count = excluded.unread_count,
+                last_message_preview = excluded.last_message_preview,
+                last_message_at = excluded.last_message_at,
+                avatar_hex = excluded.avatar_hex,
+                pinned = excluded.pinned,
+                muted = excluded.muted",
+            params![
+                chat.id,
+                chat.title,
+                kind_json,
+                chat.unread_count,
+                chat.last_message_preview,
+                chat.last_message_at,
+                chat.avatar_hex,
+                i32::from(chat.pinned),
+                i32::from(chat.muted),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_chat(&self, chat_id: &str) -> CoreResult<Option<Chat>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, kind_json, unread_count, last_message_preview, last_message_at, avatar_hex, pinned, muted
+             FROM chats WHERE id = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![chat_id], |row| {
+                let kind_json: String = row.get(2)?;
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    kind_json,
+                    row.get::<_, u32>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, i32>(7)? != 0,
+                    row.get::<_, i32>(8)? != 0,
+                ))
+            })
+            .optional()?;
+
+        match row {
+            Some((
+                id,
+                title,
+                kind_json,
+                unread_count,
+                last_message_preview,
+                last_message_at,
+                avatar_hex,
+                pinned,
+                muted,
+            )) => {
+                let kind: ChatKind = serde_json::from_str(&kind_json)?;
+                Ok(Some(Chat {
+                    id,
+                    title,
+                    kind,
+                    unread_count,
+                    last_message_preview,
+                    last_message_at,
+                    avatar_hex,
+                    pinned,
+                    muted,
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_chats(&self) -> CoreResult<Vec<Chat>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, kind_json, unread_count, last_message_preview, last_message_at, avatar_hex, pinned, muted
+             FROM chats
+             ORDER BY pinned DESC, COALESCE(last_message_at, 0) DESC, title ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, u32>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, i32>(7)? != 0,
+                row.get::<_, i32>(8)? != 0,
+            ))
+        })?;
+
+        let mut chats = Vec::new();
+        for row in rows {
+            let (
+                id,
+                title,
+                kind_json,
+                unread_count,
+                last_message_preview,
+                last_message_at,
+                avatar_hex,
+                pinned,
+                muted,
+            ) = row?;
+            let kind: ChatKind = serde_json::from_str(&kind_json)?;
+            chats.push(Chat {
+                id,
+                title,
+                kind,
+                unread_count,
+                last_message_preview,
+                last_message_at,
+                avatar_hex,
+                pinned,
+                muted,
+            });
+        }
+        Ok(chats)
+    }
+
+    pub fn mark_chat_read(&self, chat_id: &str) -> CoreResult<()> {
+        let changed = self.conn.execute(
+            "UPDATE chats SET unread_count = 0 WHERE id = ?1",
+            params![chat_id],
+        )?;
+        if changed == 0 {
+            return Err(CoreError::ChatNotFound(chat_id.to_string()));
+        }
+        Ok(())
+    }
+
+    pub fn increment_unread(&self, chat_id: &str) -> CoreResult<()> {
+        let changed = self.conn.execute(
+            "UPDATE chats SET unread_count = unread_count + 1 WHERE id = ?1",
+            params![chat_id],
+        )?;
+        if changed == 0 {
+            return Err(CoreError::ChatNotFound(chat_id.to_string()));
+        }
+        Ok(())
+    }
+
+    pub fn insert_message(&self, message: &Message, increment_unread: bool) -> CoreResult<()> {
+        if self.get_chat(&message.chat_id)?.is_none() {
+            return Err(CoreError::ChatNotFound(message.chat_id.clone()));
+        }
+
+        let body_json = serde_json::to_string(&message.body)?;
+        let searchable = message.body.searchable_text();
+        let preview = message.body.preview_text();
+
+        self.conn.execute(
+            "INSERT OR REPLACE INTO messages
+                (id, chat_id, sender_id, sender_name, timestamp_ms, body_kind, body_json, searchable_text, status, is_outgoing)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                message.id,
+                message.chat_id,
+                message.sender_id,
+                message.sender_name,
+                message.timestamp_ms,
+                message.body.kind_str(),
+                body_json,
+                searchable,
+                message.status.as_str(),
+                i32::from(message.is_outgoing),
+            ],
+        )?;
+
+        self.conn.execute(
+            "DELETE FROM messages_fts WHERE message_id = ?1",
+            params![message.id],
+        )?;
+        self.conn.execute(
+            "INSERT INTO messages_fts (message_id, chat_id, sender_name, content)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![message.id, message.chat_id, message.sender_name, searchable],
+        )?;
+
+        for reaction in &message.reactions {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO reactions (message_id, emoji, sender_id, timestamp_ms)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    message.id,
+                    reaction.emoji,
+                    reaction.sender_id,
+                    reaction.timestamp_ms
+                ],
+            )?;
+        }
+
+        let unread_delta: u32 = if increment_unread { 1 } else { 0 };
+        self.conn.execute(
+            "UPDATE chats
+             SET last_message_preview = CASE
+                    WHEN last_message_at IS NULL OR ?2 >= last_message_at THEN ?1
+                    ELSE last_message_preview
+                 END,
+                 last_message_at = CASE
+                    WHEN last_message_at IS NULL OR ?2 >= last_message_at THEN ?2
+                    ELSE last_message_at
+                 END,
+                 unread_count = unread_count + ?3
+             WHERE id = ?4",
+            params![preview, message.timestamp_ms, unread_delta, message.chat_id],
+        )?;
+
+        Ok(())
+    }
+
+    pub fn list_messages(&self, chat_id: &str) -> CoreResult<Vec<Message>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, chat_id, sender_id, sender_name, timestamp_ms, body_json, status, is_outgoing
+             FROM messages
+             WHERE chat_id = ?1
+             ORDER BY timestamp_ms ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![chat_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, i32>(7)? != 0,
+            ))
+        })?;
+
+        let mut messages = Vec::new();
+        for row in rows {
+            let (id, chat_id, sender_id, sender_name, timestamp_ms, body_json, status, is_outgoing) =
+                row?;
+            let body: MessageBody = serde_json::from_str(&body_json)?;
+            let reactions = self.list_reactions(&id)?;
+            messages.push(Message {
+                id,
+                chat_id,
+                sender_id,
+                sender_name,
+                timestamp_ms,
+                body,
+                reactions,
+                status: DeliveryStatus::parse(&status),
+                is_outgoing,
+            });
+        }
+        Ok(messages)
+    }
+
+    pub fn get_message(&self, message_id: &str) -> CoreResult<Option<Message>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, chat_id, sender_id, sender_name, timestamp_ms, body_json, status, is_outgoing
+             FROM messages WHERE id = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![message_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, i32>(7)? != 0,
+                ))
+            })
+            .optional()?;
+
+        match row {
+            Some((
+                id,
+                chat_id,
+                sender_id,
+                sender_name,
+                timestamp_ms,
+                body_json,
+                status,
+                is_outgoing,
+            )) => {
+                let body: MessageBody = serde_json::from_str(&body_json)?;
+                let reactions = self.list_reactions(&id)?;
+                Ok(Some(Message {
+                    id,
+                    chat_id,
+                    sender_id,
+                    sender_name,
+                    timestamp_ms,
+                    body,
+                    reactions,
+                    status: DeliveryStatus::parse(&status),
+                    is_outgoing,
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn list_reactions(&self, message_id: &str) -> CoreResult<Vec<Reaction>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT emoji, sender_id, timestamp_ms
+             FROM reactions
+             WHERE message_id = ?1
+             ORDER BY timestamp_ms ASC, emoji ASC",
+        )?;
+        let rows = stmt.query_map(params![message_id], |row| {
+            Ok(Reaction {
+                emoji: row.get(0)?,
+                sender_id: row.get(1)?,
+                timestamp_ms: row.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Toggles a reaction on a message. Returns `true` if added, `false` if removed.
+    pub fn toggle_reaction(
+        &self,
+        message_id: &str,
+        emoji: &str,
+        sender_id: &str,
+        timestamp_ms: i64,
+    ) -> CoreResult<bool> {
+        if self.get_message(message_id)?.is_none() {
+            return Err(CoreError::MessageNotFound(message_id.to_string()));
+        }
+
+        let deleted = self.conn.execute(
+            "DELETE FROM reactions WHERE message_id = ?1 AND emoji = ?2 AND sender_id = ?3",
+            params![message_id, emoji, sender_id],
+        )?;
+        if deleted > 0 {
+            return Ok(false);
+        }
+
+        self.conn.execute(
+            "INSERT INTO reactions (message_id, emoji, sender_id, timestamp_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![message_id, emoji, sender_id, timestamp_ms],
+        )?;
+        Ok(true)
+    }
+
+    pub fn update_delivery_status(
+        &self,
+        message_id: &str,
+        status: DeliveryStatus,
+    ) -> CoreResult<()> {
+        let changed = self.conn.execute(
+            "UPDATE messages SET status = ?1 WHERE id = ?2",
+            params![status.as_str(), message_id],
+        )?;
+        if changed == 0 {
+            return Err(CoreError::MessageNotFound(message_id.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Full-text search over messages using SQLite FTS5.
+    pub fn search_messages(
+        &self,
+        query: &str,
+        chat_id: Option<&str>,
+    ) -> CoreResult<Vec<SearchHit>> {
+        let cleaned = sanitize_fts_query(query);
+        if cleaned.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut hits = Vec::new();
+        if let Some(cid) = chat_id {
+            let mut stmt = self.conn.prepare(
+                "SELECT m.id, m.chat_id, c.title, m.sender_name,
+                        snippet(messages_fts, 3, '[', ']', '…', 12),
+                        m.timestamp_ms
+                 FROM messages_fts
+                 JOIN messages m ON m.id = messages_fts.message_id
+                 JOIN chats c ON c.id = m.chat_id
+                 WHERE messages_fts MATCH ?1 AND m.chat_id = ?2
+                 ORDER BY m.timestamp_ms DESC
+                 LIMIT 50",
+            )?;
+            let rows = stmt.query_map(params![cleaned, cid], |row| {
+                Ok(SearchHit {
+                    message_id: row.get(0)?,
+                    chat_id: row.get(1)?,
+                    chat_title: row.get(2)?,
+                    sender_name: row.get(3)?,
+                    snippet: row.get(4)?,
+                    timestamp_ms: row.get(5)?,
+                })
+            })?;
+            for r in rows {
+                hits.push(r?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT m.id, m.chat_id, c.title, m.sender_name,
+                        snippet(messages_fts, 3, '[', ']', '…', 12),
+                        m.timestamp_ms
+                 FROM messages_fts
+                 JOIN messages m ON m.id = messages_fts.message_id
+                 JOIN chats c ON c.id = m.chat_id
+                 WHERE messages_fts MATCH ?1
+                 ORDER BY m.timestamp_ms DESC
+                 LIMIT 50",
+            )?;
+            let rows = stmt.query_map(params![cleaned], |row| {
+                Ok(SearchHit {
+                    message_id: row.get(0)?,
+                    chat_id: row.get(1)?,
+                    chat_title: row.get(2)?,
+                    sender_name: row.get(3)?,
+                    snippet: row.get(4)?,
+                    timestamp_ms: row.get(5)?,
+                })
+            })?;
+            for r in rows {
+                hits.push(r?);
+            }
+        }
+        Ok(hits)
+    }
+}
+
+fn sanitize_fts_query(raw: &str) -> String {
+    raw.split_whitespace()
+        .filter_map(|token| {
+            let stripped: String = token
+                .chars()
+                .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+                .collect();
+            if stripped.is_empty() {
+                None
+            } else {
+                Some(format!("\"{stripped}\"*"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
