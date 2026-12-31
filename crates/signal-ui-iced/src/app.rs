@@ -4,12 +4,14 @@ use std::path::PathBuf;
 
 use chrono::{DateTime, Local, Utc};
 use iced::widget::{
-    Column, Row, Space, button, column, container, image, row, scrollable, text, text_input,
+    Column, MouseArea, Row, Space, Stack, button, column, container, image, row, scrollable, text,
+    text_input,
 };
-use iced::{Alignment, Element, Font, Length, Task, Theme};
+use iced::{Alignment, Background, Color, Element, Font, Length, Task, Theme};
+use signal_core::emoji::SkinTone;
 use signal_core::{
     ActivePicker, AppController, AppPaths, Chat, EmojiCategory, LinkState, Message as CoreMessage,
-    MessageBody, QUICK_REACTIONS, Rgb, SyncStatus, generate_sample_png,
+    MessageBody, PictureAttachment, QUICK_REACTIONS, Rgb, SyncStatus, generate_sample_png,
 };
 use tempfile::TempDir;
 
@@ -36,8 +38,11 @@ pub enum UiMessage {
     ClearPendingPicture,
     ToggleEmojiPicker,
     SelectEmojiCategory(EmojiCategory),
+    SelectSkinTone(SkinTone),
     EmojiSearchChanged(String),
     InsertEmoji(String),
+    OpenLightbox(PictureAttachment),
+    CloseLightbox,
     ToggleStickerPicker,
     SelectStickerPack(String),
     SendSticker { pack_id: String, sticker_id: String },
@@ -50,6 +55,8 @@ pub struct SignalIcedApp {
     _media_dir: Option<TempDir>,
     pub unread_only: bool,
     pub show_link_panel: bool,
+    pub selected_skin_tone: SkinTone,
+    pub lightbox_picture: Option<PictureAttachment>,
 }
 
 impl SignalIcedApp {
@@ -62,6 +69,8 @@ impl SignalIcedApp {
                     _media_dir: None,
                     unread_only: false,
                     show_link_panel: false,
+                    selected_skin_tone: SkinTone::Default,
+                    lightbox_picture: None,
                 },
                 Task::none(),
             ),
@@ -85,6 +94,8 @@ impl SignalIcedApp {
                 _media_dir: Some(media_dir),
                 unread_only: false,
                 show_link_panel: false,
+                selected_skin_tone: SkinTone::Default,
+                lightbox_picture: None,
             },
             Task::none(),
         )
@@ -221,11 +232,25 @@ impl SignalIcedApp {
                 self.controller.emoji_category = category;
                 self.controller.emoji_query.clear();
             }
+            UiMessage::SelectSkinTone(tone) => {
+                self.selected_skin_tone = tone;
+            }
             UiMessage::EmojiSearchChanged(query) => {
                 self.controller.emoji_query = query;
             }
             UiMessage::InsertEmoji(glyph) => {
-                self.controller.append_emoji_to_composer(&glyph);
+                let toned = self
+                    .controller
+                    .emojis
+                    .apply_skin_tone(&glyph, self.selected_skin_tone);
+                self.controller.append_emoji_to_composer(&toned);
+                self.controller.emojis.record_recent(&toned);
+            }
+            UiMessage::OpenLightbox(picture) => {
+                self.lightbox_picture = Some(picture);
+            }
+            UiMessage::CloseLightbox => {
+                self.lightbox_picture = None;
             }
             UiMessage::ToggleStickerPicker => {
                 self.controller.set_active_picker(ActivePicker::Sticker);
@@ -263,10 +288,141 @@ impl SignalIcedApp {
             .width(Length::Fill)
             .height(Length::Fill);
 
-        container(layout)
+        let base: Element<'_, UiMessage> = container(layout)
             .width(Length::Fill)
             .height(Length::Fill)
             .style(move |_| surface_container(p.canvas, None, 0.0))
+            .into();
+
+        if let Some(picture) = &self.lightbox_picture {
+            Stack::new()
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .push(base)
+                .push(self.view_lightbox(picture))
+                .into()
+        } else {
+            base
+        }
+    }
+
+    fn view_lightbox(&self, picture: &PictureAttachment) -> Element<'_, UiMessage> {
+        let p = self.controller.palette;
+
+        let image_size = {
+            let max_w = 560.0_f32;
+            let max_h = 360.0_f32;
+            let aspect = picture.width.max(1) as f32 / picture.height.max(1) as f32;
+            if max_w / aspect <= max_h {
+                (max_w, max_w / aspect)
+            } else {
+                (max_h * aspect, max_h)
+            }
+        };
+
+        let media: Element<'_, UiMessage> = match self
+            .controller
+            .media
+            .read_bytes(&picture.hash, picture.format)
+        {
+            Ok(bytes) => {
+                let handle = image::Handle::from_bytes(bytes);
+                image(handle)
+                    .width(Length::Fixed(image_size.0))
+                    .height(Length::Fixed(image_size.1))
+                    .content_fit(iced::ContentFit::Contain)
+                    .into()
+            }
+            Err(_) => container(
+                text("Image unavailable")
+                    .size(13)
+                    .color(to_iced_color(p.text_muted)),
+            )
+            .width(Length::Fixed(image_size.0))
+            .height(Length::Fixed(image_size.1))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(move |_| surface_container(p.surface_2, Some(p.border_subtle), 10.0))
+            .into(),
+        };
+
+        let mut details = Column::new().spacing(6).align_x(Alignment::Center);
+        details = details.push(
+            text(picture.filename.clone())
+                .size(15)
+                .color(to_iced_color(p.text_primary)),
+        );
+        details = details.push(
+            text(format!(
+                "{} × {} • {} • {:.1} KB",
+                picture.width,
+                picture.height,
+                picture.format.display_name(),
+                picture.size_bytes as f64 / 1024.0
+            ))
+            .size(11)
+            .color(to_iced_color(p.text_secondary)),
+        );
+        if let Some(caption) = picture
+            .caption
+            .as_ref()
+            .filter(|caption| !caption.trim().is_empty())
+        {
+            details = details.push(
+                text(caption.clone())
+                    .size(13)
+                    .color(to_iced_color(p.text_primary)),
+            );
+        }
+
+        let close_btn = button(text("Close").size(13))
+            .padding([7, 16])
+            .style(pill_button_style(
+                p.accent_signal_blue,
+                p.accent_signal_blue_hover,
+                p.text_on_accent,
+                None,
+                8.0,
+            ))
+            .on_press(UiMessage::CloseLightbox);
+
+        let card = container(
+            column![
+                row![
+                    text("Image")
+                        .size(13)
+                        .color(to_iced_color(p.accent_signal_blue)),
+                    Space::new().width(Length::Fill),
+                    text(picture.format.display_name())
+                        .size(11)
+                        .color(to_iced_color(p.text_secondary)),
+                ]
+                .align_y(Alignment::Center),
+                container(media)
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center),
+                details,
+                row![Space::new().width(Length::Fill), close_btn].align_y(Alignment::Center),
+            ]
+            .spacing(12),
+        )
+        .max_width(640.0)
+        .padding(18)
+        .style(move |_| surface_container(p.surface_1, Some(p.border_subtle), 16.0));
+
+        let overlay = container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .padding(24)
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.82))),
+                ..Default::default()
+            });
+
+        MouseArea::new(overlay)
+            .on_press(UiMessage::CloseLightbox)
             .into()
     }
 
@@ -655,9 +811,20 @@ impl SignalIcedApp {
                 if let Ok(bytes) = self.controller.media.read_bytes(&pic.hash, pic.format) {
                     let handle = image::Handle::from_bytes(bytes);
                     col = col.push(
-                        image(handle)
-                            .width(Length::Fixed(240.0))
-                            .height(Length::Fixed(135.0)),
+                        button(
+                            image(handle)
+                                .width(Length::Fixed(240.0))
+                                .height(Length::Fixed(135.0)),
+                        )
+                        .padding(0)
+                        .style(pill_button_style(
+                            p.surface_1,
+                            p.surface_3,
+                            p.text_primary,
+                            Some(p.border_subtle),
+                            8.0,
+                        ))
+                        .on_press(UiMessage::OpenLightbox(pic.clone())),
                     );
                 }
                 if let Some(caption) = &pic.caption {
@@ -958,15 +1125,52 @@ impl SignalIcedApp {
             .into()
     }
 
+    fn emoji_grid(&self, items: Vec<(String, String)>) -> Element<'_, UiMessage> {
+        let p = self.controller.palette;
+        let mut grid = Column::new().spacing(6);
+        let mut grid_row = Row::new().spacing(6);
+        let mut count = 0usize;
+        for (display, raw) in items {
+            grid_row = grid_row.push(
+                button(text(display).size(19))
+                    .padding([4, 8])
+                    .style(pill_button_style(
+                        p.surface_1,
+                        p.surface_3,
+                        p.text_primary,
+                        Some(p.border_subtle),
+                        8.0,
+                    ))
+                    .on_press(UiMessage::InsertEmoji(raw)),
+            );
+            count += 1;
+            if count % 10 == 0 {
+                grid = grid.push(grid_row);
+                grid_row = Row::new().spacing(6);
+            }
+        }
+        if count % 10 != 0 {
+            grid = grid.push(grid_row);
+        }
+
+        scrollable(grid)
+            .width(Length::Fill)
+            .height(Length::Fixed(220.0))
+            .into()
+    }
+
     fn view_emoji_picker(&self) -> Element<'_, UiMessage> {
         let p = self.controller.palette;
-        let mut tabs = Row::new().spacing(6);
+        let query_empty = self.controller.emoji_query.trim().is_empty();
+        let tone = self.selected_skin_tone;
+
+        // Compact Signal-style icon strip of all 9 categories.
+        let mut tabs = Row::new().spacing(5).align_y(Alignment::Center);
         for cat in EmojiCategory::ALL {
-            let active =
-                self.controller.emoji_category == *cat && self.controller.emoji_query.is_empty();
+            let active = self.controller.emoji_category == *cat && query_empty;
             tabs = tabs.push(
-                button(text(format!("{} {}", cat.icon(), cat.label())).size(12))
-                    .padding([5, 9])
+                button(text(cat.icon()).size(15))
+                    .padding([4, 7])
                     .style(pill_button_style(
                         if active {
                             p.accent_signal_blue
@@ -975,15 +1179,53 @@ impl SignalIcedApp {
                         },
                         p.accent_signal_blue_hover,
                         p.text_primary,
-                        None,
+                        if active {
+                            Some(p.accent_signal_blue)
+                        } else {
+                            None
+                        },
                         8.0,
                     ))
                     .on_press(UiMessage::SelectEmojiCategory(*cat)),
             );
         }
+        tabs = tabs.push(Space::new().width(Length::Fill));
+        if query_empty {
+            tabs = tabs.push(
+                text(self.controller.emoji_category.label())
+                    .size(11)
+                    .color(to_iced_color(p.text_secondary)),
+            );
+        }
+
+        // Skin-tone swatches next to the search field.
+        let mut tones = Row::new().spacing(4).align_y(Alignment::Center);
+        for tone_option in SkinTone::ALL {
+            let active = tone == *tone_option;
+            tones = tones.push(
+                button(text(tone_option.swatch()).size(13))
+                    .padding([4, 6])
+                    .style(pill_button_style(
+                        if active {
+                            p.accent_signal_blue
+                        } else {
+                            p.surface_3
+                        },
+                        p.accent_signal_blue_hover,
+                        p.text_primary,
+                        if active {
+                            Some(p.accent_signal_blue)
+                        } else {
+                            Some(p.border_subtle)
+                        },
+                        8.0,
+                    ))
+                    .on_press(UiMessage::SelectSkinTone(*tone_option)),
+            );
+        }
 
         let search = text_input(
-            "Filter emojis by shortcode or keyword (e.g. :lock:, rust)...",
+            "Search shortcode or keyword (e.g. :lock:, rust)...",
             &self.controller.emoji_query,
         )
         .on_input(UiMessage::EmojiSearchChanged)
@@ -991,7 +1233,55 @@ impl SignalIcedApp {
         .size(12)
         .style(amoled_input_style(p));
 
-        let entries = if self.controller.emoji_query.trim().is_empty() {
+        let search_row = row![container(search).width(Length::Fill), tones]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+        let mut picker = Column::new().spacing(8).push(tabs).push(search_row);
+
+        // Recent row at the top when there is no active search.
+        let recent = self.controller.emojis.recent();
+        if query_empty && !recent.is_empty() {
+            let recent_items = recent
+                .iter()
+                .map(|glyph| {
+                    (
+                        self.controller.emojis.apply_skin_tone(glyph, tone),
+                        glyph.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let mut recent_rows = Column::new().spacing(6);
+            for chunk in recent_items.chunks(10) {
+                let mut recent_row = Row::new().spacing(6);
+                for (display, raw) in chunk {
+                    recent_row = recent_row.push(
+                        button(text(display.clone()).size(18))
+                            .padding([3, 7])
+                            .style(pill_button_style(
+                                p.surface_1,
+                                p.surface_3,
+                                p.text_primary,
+                                Some(p.border_subtle),
+                                8.0,
+                            ))
+                            .on_press(UiMessage::InsertEmoji(raw.clone())),
+                    );
+                }
+                recent_rows = recent_rows.push(recent_row);
+            }
+            picker = picker.push(
+                column![
+                    text("Recent")
+                        .size(11)
+                        .color(to_iced_color(p.text_secondary)),
+                    recent_rows,
+                ]
+                .spacing(4),
+            );
+        }
+
+        let entries = if query_empty {
             self.controller
                 .emojis
                 .by_category(self.controller.emoji_category)
@@ -999,23 +1289,27 @@ impl SignalIcedApp {
             self.controller.emojis.search(&self.controller.emoji_query)
         };
 
-        let mut grid_row = Row::new().spacing(6);
-        for entry in entries.into_iter().take(12) {
-            grid_row = grid_row.push(
-                button(text(entry.glyph).size(20))
-                    .padding([6, 10])
-                    .style(pill_button_style(
-                        p.surface_1,
-                        p.surface_3,
-                        p.text_primary,
-                        Some(p.border_subtle),
-                        8.0,
-                    ))
-                    .on_press(UiMessage::InsertEmoji(entry.glyph.to_string())),
+        let items = entries
+            .into_iter()
+            .map(|entry| {
+                (
+                    self.controller.emojis.apply_skin_tone(entry.glyph, tone),
+                    entry.glyph.to_string(),
+                )
+            })
+            .collect::<Vec<_>>();
+
+        if items.is_empty() {
+            picker = picker.push(
+                text("No matching emojis")
+                    .size(12)
+                    .color(to_iced_color(p.text_muted)),
             );
+        } else {
+            picker = picker.push(self.emoji_grid(items));
         }
 
-        container(column![tabs, search, grid_row].spacing(8))
+        container(picker)
             .width(Length::Fill)
             .padding([10, 16])
             .style(move |_| surface_container(p.surface_2, Some(p.border_subtle), 0.0))
@@ -1312,5 +1606,60 @@ mod tests {
             app.controller.status_banner.as_deref(),
             Some("Device unlinked")
         );
+    }
+
+    #[test]
+    fn skin_tone_is_applied_on_insert_and_recorded_as_recent() {
+        let (mut app, _) = SignalIcedApp::boot_demo();
+        let _ = app.update(UiMessage::ComposerChanged(String::new()));
+        let _ = app.update(UiMessage::SelectSkinTone(SkinTone::Medium));
+        assert_eq!(app.selected_skin_tone, SkinTone::Medium);
+
+        let _ = app.update(UiMessage::InsertEmoji("👍".into()));
+
+        let expected = app
+            .controller
+            .emojis
+            .apply_skin_tone("👍", SkinTone::Medium);
+        assert_ne!(expected, "👍");
+        assert_eq!(app.controller.composer_text, expected);
+        assert_eq!(app.controller.emojis.recent().first(), Some(&expected));
+    }
+
+    #[test]
+    fn lightbox_opens_and_closes_for_picture_messages() {
+        let (mut app, _) = SignalIcedApp::boot_demo();
+        let _ = app.update(UiMessage::AttachSamplePicture);
+        let picture = app.controller.pending_picture.clone().unwrap();
+        assert!(app.lightbox_picture.is_none());
+
+        let _ = app.update(UiMessage::OpenLightbox(picture.clone()));
+        assert_eq!(app.lightbox_picture.as_ref(), Some(&picture));
+
+        let _ = app.update(UiMessage::CloseLightbox);
+        assert!(app.lightbox_picture.is_none());
+    }
+
+    #[test]
+    fn all_nine_emoji_categories_are_accessible_through_controller() {
+        let (mut app, _) = SignalIcedApp::boot_demo();
+        assert_eq!(EmojiCategory::ALL.len(), 9);
+
+        let mut total = 0;
+        for category in EmojiCategory::ALL {
+            let _ = app.update(UiMessage::SelectEmojiCategory(*category));
+            assert_eq!(app.controller.emoji_category, *category);
+            assert!(app.controller.emoji_query.is_empty());
+            let entries = app.controller.emojis.by_category(*category);
+            assert!(
+                !entries.is_empty(),
+                "category {:?} should have emojis",
+                category
+            );
+            total += entries.len();
+        }
+
+        assert_eq!(total, app.controller.emojis.all().len());
+        assert!(total >= 1900, "expected full emoji catalog, got {total}");
     }
 }
