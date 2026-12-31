@@ -16,6 +16,7 @@ use signal_core::{
 };
 use tempfile::TempDir;
 
+use crate::gifs::{GifPreset, encode_animated_gif, ensure_cached_gif, filter_presets};
 use crate::icons::mono_icon;
 use crate::theme::{GpuiAmoledTheme, to_gpui_color};
 
@@ -99,6 +100,7 @@ pub struct SignalGpuiApp {
     pub picker_tab: PickerTab,
     pub picker_search: String,
     pub skin_tone_menu_open: bool,
+    pub playing_voice_message_id: Option<String>,
     pub lightbox_picture: Option<PictureAttachment>,
     pub editing_message_id: Option<String>,
 }
@@ -145,6 +147,7 @@ impl SignalGpuiApp {
             picker_tab: PickerTab::Emoji,
             picker_search: String::new(),
             skin_tone_menu_open: false,
+            playing_voice_message_id: None,
             lightbox_picture: None,
             editing_message_id: None,
         }
@@ -193,6 +196,7 @@ impl SignalGpuiApp {
                     picker_tab: PickerTab::Emoji,
                     picker_search: String::new(),
                     skin_tone_menu_open: false,
+                    playing_voice_message_id: None,
                     lightbox_picture: None,
                     editing_message_id: None,
                 };
@@ -939,37 +943,27 @@ impl SignalGpuiApp {
         }
     }
 
-    pub fn filtered_gif_presets(&self) -> Vec<(&'static str, &'static str, &'static str)> {
-        const PRESETS: &[(&str, &str, &str)] = &[
-            ("Celebrate", "🎉", "party confetti yay celebration"),
-            ("Mind Blown", "🤯", "wow shocked boom mindblown"),
-            ("LOL", "😂", "laugh funny hilarious crying"),
-            ("Thumbs Up", "👍", "ok yes agree nice good"),
-            ("Fire", "🔥", "lit hot awesome flame"),
-            ("Applause", "👏", "clap bravo congrats"),
-            ("Facepalm", "🤦", "bruh sigh oops fail"),
-            ("Love", "❤️", "heart cute thanks love"),
-            ("Thinking", "🤔", "hmm curious wonder"),
-            ("Rocket", "🚀", "ship launch fast moon"),
-        ];
-        let query = self.picker_search.trim().to_ascii_lowercase();
-        if query.is_empty() {
-            PRESETS.to_vec()
-        } else {
-            PRESETS
-                .iter()
-                .copied()
-                .filter(|(label, _, tags)| {
-                    label.to_ascii_lowercase().contains(&query) || tags.contains(&query)
-                })
-                .collect()
-        }
+    pub fn filtered_gif_presets(&self) -> Vec<GifPreset> {
+        filter_presets(&self.picker_search)
     }
 
-    pub fn send_gif_preset(&mut self, label: &str, emoji_art: &str) {
-        let prev = std::mem::take(&mut self.controller.composer_text);
-        self.controller.composer_text = format!("{emoji_art} [GIF: {label}]");
-        if let Err(err) = self.controller.send_current_composer() {
+    pub fn send_gif_preset(&mut self, preset: GifPreset) {
+        let bytes = match encode_animated_gif(preset) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.controller.status_banner = Some(format!("GIF encode error: {err}"));
+                return;
+            }
+        };
+        let saved_text = std::mem::take(&mut self.controller.composer_text);
+        let saved_pic = self.controller.pending_picture.take();
+        let filename = format!("{}.gif", preset.slug);
+        if let Err(err) = self
+            .controller
+            .attach_picture_bytes(&bytes, &filename, None)
+        {
+            self.controller.status_banner = Some(err.to_string());
+        } else if let Err(err) = self.controller.send_current_composer() {
             self.controller.status_banner = Some(err.to_string());
         } else {
             self.needs_scroll_bottom = true;
@@ -978,7 +972,8 @@ impl SignalGpuiApp {
                 self.form_focus = None;
             }
         }
-        self.controller.composer_text = prev;
+        self.controller.composer_text = saved_text;
+        self.controller.pending_picture = saved_pic;
     }
 
     fn emoji_category_icon(cat: EmojiCategory) -> &'static str {
@@ -1106,11 +1101,14 @@ impl SignalGpuiApp {
         if self.form_focus.is_some() {
             match key {
                 "backspace" => {
-                    if !self.pop_form_text() {
-                        self.form_focus = None;
-                    }
+                    self.pop_form_text();
                 }
-                "escape" => self.form_focus = None,
+                "escape" => {
+                    if self.form_focus == Some(FormField::PickerSearch) {
+                        self.controller.active_picker = ActivePicker::None;
+                    }
+                    self.form_focus = None;
+                }
                 _ => {
                     if let Some(ch) = &event.keystroke.key_char {
                         self.set_form_text(ch);
@@ -3089,22 +3087,49 @@ impl SignalGpuiApp {
                     pic_col = pic_col.child(badge);
                 } else if img_path.is_file() {
                     let picture = pic.clone();
+                    let is_gif = pic.format == signal_core::ImageFormat::Gif;
+                    let has_caption = pic.caption.is_some();
                     let aspect_h = if pic.width > 0 {
                         (300.0 * pic.height as f32 / pic.width as f32).clamp(140.0, 320.0)
                     } else {
                         180.0
                     };
-                    pic_col = pic_col.child(
-                        img(img_path)
-                            .w_full()
-                            .h(px(aspect_h))
-                            .rounded_t(px(18.0))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_lightbox(picture.clone());
-                                cx.notify();
-                            })),
-                    );
+                    let mut media_box = div()
+                        .id(("pic-media", idx))
+                        .relative()
+                        .w_full()
+                        .h(px(aspect_h))
+                        .overflow_hidden()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_lightbox(picture.clone());
+                            cx.notify();
+                        }))
+                        .child(
+                            img(img_path)
+                                .w_full()
+                                .h_full()
+                                .object_fit(gpui::ObjectFit::Cover)
+                                .when(has_caption, |el| el.rounded_t(px(18.0)))
+                                .when(!has_caption, |el| el.rounded(px(18.0))),
+                        );
+                    if is_gif {
+                        media_box = media_box.child(
+                            div()
+                                .absolute()
+                                .top(px(8.0))
+                                .left(px(8.0))
+                                .px_1p5()
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(gpui::rgba(0x000000b8))
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme.text_primary)
+                                .child("GIF"),
+                        );
+                    }
+                    pic_col = pic_col.child(media_box);
                 }
                 if let Some(caption) = &pic.caption {
                     pic_col = pic_col.child(
@@ -3131,6 +3156,7 @@ impl SignalGpuiApp {
                         .justify_center()
                         .px_2()
                         .py_1()
+                        .font_family("Noto Color Emoji")
                         .text_size(px(68.0))
                         .line_height(px(76.0))
                         .child(sticker.emoji.clone()),
@@ -3193,6 +3219,8 @@ impl SignalGpuiApp {
                 );
             }
             MessageBody::VoiceNote(voice) => {
+                let is_playing = self.playing_voice_message_id.as_deref() == Some(msg.id.as_str());
+                let voice_msg_id = msg.id.clone();
                 let mut bars = div().flex().items_center().gap(px(2.0));
                 let heights: Vec<u8> = if voice.waveform.is_empty() {
                     (0..24).map(|i| 4 + ((i * 11 + 5) % 16) as u8).collect()
@@ -3200,6 +3228,7 @@ impl SignalGpuiApp {
                     voice.waveform.iter().take(24).copied().collect()
                 };
                 for (bar_idx, height) in heights.into_iter().enumerate() {
+                    let active_bar = is_playing && bar_idx < 12;
                     bars = bars.child(
                         div()
                             .id(("voice-bar", idx * 100 + bar_idx))
@@ -3207,7 +3236,13 @@ impl SignalGpuiApp {
                             .h(px(6.0 + (height % 16) as f32))
                             .rounded_full()
                             .bg(if msg.is_outgoing {
-                                gpui::rgba(0xffffffe0)
+                                if active_bar {
+                                    gpui::rgba(0xffffffff)
+                                } else {
+                                    gpui::rgba(0xffffffa8)
+                                }
+                            } else if active_bar {
+                                theme.text_primary
                             } else {
                                 theme.accent_signal_blue
                             }),
@@ -3223,6 +3258,7 @@ impl SignalGpuiApp {
                         .py_0p5()
                         .child(
                             div()
+                                .id(("voice-play-btn", idx))
                                 .size(px(36.0))
                                 .flex_shrink_0()
                                 .rounded_full()
@@ -3231,11 +3267,37 @@ impl SignalGpuiApp {
                                 } else {
                                     theme.accent_signal_blue
                                 })
+                                .hover(|s| {
+                                    s.bg(if msg.is_outgoing {
+                                        gpui::rgba(0xffffff44)
+                                    } else {
+                                        theme.accent_signal_blue_hover
+                                    })
+                                })
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .pl(px(2.0))
-                                .child(mono_icon("icons/play.svg", px(15.0), theme.text_on_accent)),
+                                .when(!is_playing, |el| el.pl(px(2.0)))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.playing_voice_message_id.as_deref()
+                                        == Some(voice_msg_id.as_str())
+                                    {
+                                        this.playing_voice_message_id = None;
+                                    } else {
+                                        this.playing_voice_message_id = Some(voice_msg_id.clone());
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(mono_icon(
+                                    if is_playing {
+                                        "icons/pause.svg"
+                                    } else {
+                                        "icons/play.svg"
+                                    },
+                                    px(15.0),
+                                    theme.text_on_accent,
+                                )),
                         )
                         .child(
                             div().flex().flex_col().gap_1().child(bars).child(
@@ -3247,7 +3309,11 @@ impl SignalGpuiApp {
                                     } else {
                                         theme.text_secondary
                                     })
-                                    .child(format!("{mins}:{secs:02}")),
+                                    .child(if is_playing {
+                                        format!("Playing · {mins}:{secs:02}")
+                                    } else {
+                                        format!("{mins}:{secs:02}")
+                                    }),
                             ),
                         ),
                 );
@@ -4471,59 +4537,48 @@ impl SignalGpuiApp {
                 popover = popover.child(scroll).child(bottom_packs);
             }
             PickerTab::Gifs => {
+                let cache_dir = std::env::temp_dir().join("signal-rs-gifs");
                 let presets = self.filtered_gif_presets();
                 let mut grid = div().flex().flex_wrap().gap_2();
-                for (idx, (label, emoji_art, _)) in presets.into_iter().enumerate() {
-                    grid = grid.child(
+                for (idx, preset) in presets.into_iter().enumerate() {
+                    let mut card = div()
+                        .id(("gif-preset", idx))
+                        .relative()
+                        .w(px(152.0))
+                        .h(px(92.0))
+                        .rounded(px(10.0))
+                        .bg(gpui::rgb(0x1B1B24))
+                        .hover(|s| s.opacity(0.9))
+                        .overflow_hidden()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.send_gif_preset(preset);
+                            cx.notify();
+                        }));
+                    if let Some(gif_path) = ensure_cached_gif(&cache_dir, preset) {
+                        card = card.child(
+                            img(gif_path)
+                                .w_full()
+                                .h_full()
+                                .object_fit(gpui::ObjectFit::Cover)
+                                .rounded(px(10.0)),
+                        );
+                    }
+                    card = card.child(
                         div()
-                            .id(("gif-preset", idx))
-                            .w(px(152.0))
-                            .h(px(84.0))
-                            .rounded(px(10.0))
-                            .bg(gpui::rgb(0x1B1B24))
-                            .hover(|s| s.bg(gpui::rgb(0x252534)))
-                            .border_1()
-                            .border_color(gpui::rgb(0x2A2A38))
-                            .p_2()
-                            .flex()
-                            .flex_col()
-                            .justify_between()
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.send_gif_preset(label, emoji_art);
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .font_family("Noto Color Emoji")
-                                            .text_size(px(28.0))
-                                            .child(emoji_art),
-                                    )
-                                    .child(
-                                        div()
-                                            .px_1p5()
-                                            .py(px(1.0))
-                                            .rounded(px(4.0))
-                                            .bg(gpui::rgb(0x2C6BED))
-                                            .text_size(px(9.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(theme.text_on_accent)
-                                            .child("GIF"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.text_primary)
-                                    .child(label),
-                            ),
+                            .absolute()
+                            .top(px(6.0))
+                            .right(px(6.0))
+                            .px_1p5()
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(gpui::rgba(0x000000b8))
+                            .text_size(px(9.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme.text_primary)
+                            .child("GIF"),
                     );
+                    grid = grid.child(card);
                 }
 
                 let scroll = div()
@@ -4531,7 +4586,7 @@ impl SignalGpuiApp {
                     .flex_1()
                     .overflow_y_scroll()
                     .px_3()
-                    .pb_3()
+                    .pb_2()
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -4540,11 +4595,51 @@ impl SignalGpuiApp {
                             .text_size(px(13.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(gpui::rgb(0x9A9CA6))
-                            .child("Trending Reactions"),
+                            .child("Trending GIFs"),
                     )
                     .child(grid);
 
-                popover = popover.child(scroll);
+                let footer = div()
+                    .w_full()
+                    .h(px(40.0))
+                    .px_3()
+                    .border_t_1()
+                    .border_color(gpui::rgb(0x22222B))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .child("Animated GIF89a"),
+                    )
+                    .child(
+                        div()
+                            .id("upload-custom-gif")
+                            .px_2()
+                            .py_1()
+                            .rounded(px(6.0))
+                            .bg(gpui::rgb(0x1F1F28))
+                            .hover(|s| s.bg(gpui::rgb(0x2A2A36)))
+                            .text_xs()
+                            .text_color(theme.text_primary)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("GIF", &["gif"])
+                                    .pick_file()
+                                {
+                                    this.attach_picture_from_path(&path);
+                                    this.send_composer();
+                                    this.controller.active_picker = ActivePicker::None;
+                                }
+                                cx.notify();
+                            }))
+                            .child("+ Upload GIF"),
+                    );
+
+                popover = popover.child(scroll).child(footer);
             }
         }
 
@@ -4933,6 +5028,23 @@ impl Render for SignalGpuiApp {
                             cx.notify();
                         }))
                         .child("Remove"),
+                );
+            } else {
+                bar = bar.child(
+                    div()
+                        .id("dismiss-status-banner")
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .hover(|s| s.bg(theme.surface_3))
+                        .text_xs()
+                        .text_color(theme.text_secondary)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.controller.status_banner = None;
+                            cx.notify();
+                        }))
+                        .child("✕"),
                 );
             }
             main_pane = main_pane.child(bar);
@@ -5930,12 +6042,19 @@ mod tests {
         app.picker_search = "rocket".to_string();
         let filtered = app.filtered_gif_presets();
         assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0].0, "Rocket");
+        assert_eq!(filtered[0].slug, "rocket");
 
         let before = app.controller.active_messages().unwrap().len();
-        app.send_gif_preset(filtered[0].0, filtered[0].1);
-        let after = app.controller.active_messages().unwrap().len();
-        assert_eq!(after, before + 1);
+        app.send_gif_preset(filtered[0]);
+        let messages = app.controller.active_messages().unwrap();
+        assert_eq!(messages.len(), before + 1);
+        assert!(matches!(
+            &messages.last().unwrap().body,
+            MessageBody::Picture(pic)
+                if pic.format == signal_core::ImageFormat::Gif
+                    && pic.width == 240
+                    && pic.height == 144
+        ));
         assert_eq!(app.controller.active_picker, ActivePicker::None);
     }
 }

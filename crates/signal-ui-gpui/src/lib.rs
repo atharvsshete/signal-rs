@@ -1,4 +1,5 @@
 pub mod app;
+pub mod gifs;
 pub mod icons;
 pub mod theme;
 

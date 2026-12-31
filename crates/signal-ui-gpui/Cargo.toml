@@ -12,6 +12,7 @@ signal-core.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 tempfile.workspace = true
+image.workspace = true
 rfd.workspace = true
 chrono.workspace = true
 notify-rust = "4.19"
