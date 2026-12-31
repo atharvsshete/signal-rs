@@ -1,24 +1,36 @@
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 
 use chrono::{DateTime, Local, Utc};
-use gpui::{Context, FocusHandle, KeyDownEvent, SharedString, Window, div, img, prelude::*, px};
+use gpui::{
+    ClipboardItem, Context, FocusHandle, KeyDownEvent, SharedString, Task, Window, div, img,
+    prelude::*, px,
+};
+use signal_core::emoji::SkinTone;
 use signal_core::{
     ActivePicker, AppController, AppPaths, Chat, EmojiCategory, LinkState, Message as CoreMessage,
-    MessageBody, QUICK_REACTIONS, Rgb, SyncStatus, generate_sample_png,
+    MessageBody, NotificationEvent, PictureAttachment, QUICK_REACTIONS, Rgb, SyncStatus,
+    generate_sample_png, load_or_create_db_key,
 };
 use tempfile::TempDir;
 
 use crate::theme::{GpuiAmoledTheme, to_gpui_color};
 
+const DISAPPEARING_TIMER_PRESETS: [Option<u64>; 4] = [None, Some(30), Some(300), Some(3600)];
+
 pub struct SignalGpuiApp {
     pub controller: AppController,
     _media_dir: Option<TempDir>,
+    _background_sync_task: Option<Task<()>>,
     focus_handle: Option<FocusHandle>,
     search_focused: bool,
     unread_only: bool,
     sync_panel_open: bool,
     device_link_panel_open: bool,
+    pub selected_skin_tone: SkinTone,
+    pub lightbox_picture: Option<PictureAttachment>,
+    pub editing_message_id: Option<String>,
 }
 
 impl SignalGpuiApp {
@@ -30,26 +42,43 @@ impl SignalGpuiApp {
         Self {
             controller,
             _media_dir: Some(media_dir),
+            _background_sync_task: None,
             focus_handle,
             search_focused: false,
             unread_only: false,
             sync_panel_open: false,
             device_link_panel_open: false,
+            selected_skin_tone: SkinTone::Default,
+            lightbox_picture: None,
+            editing_message_id: None,
         }
     }
 
     pub fn new_persistent(cx: Option<&mut Context<Self>>) -> Self {
         let paths = AppPaths::default();
-        match AppController::open_persistent(paths.data_dir()) {
-            Ok(controller) => Self {
-                controller,
-                _media_dir: None,
-                focus_handle: cx.map(|c| c.focus_handle()),
-                search_focused: false,
-                unread_only: false,
-                sync_panel_open: false,
-                device_link_panel_open: false,
-            },
+        let opened = load_or_create_db_key(paths.data_dir())
+            .and_then(|key| AppController::open_encrypted_persistent(paths.data_dir(), &key))
+            .or_else(|_| AppController::open_persistent(paths.data_dir()));
+        match opened {
+            Ok(controller) => {
+                let mut app = Self {
+                    controller,
+                    _media_dir: None,
+                    _background_sync_task: None,
+                    focus_handle: cx.as_ref().map(|c| c.focus_handle()),
+                    search_focused: false,
+                    unread_only: false,
+                    sync_panel_open: false,
+                    device_link_panel_open: false,
+                    selected_skin_tone: SkinTone::Default,
+                    lightbox_picture: None,
+                    editing_message_id: None,
+                };
+                if let Some(cx) = cx {
+                    app._background_sync_task = Some(app.spawn_background_sync(cx));
+                }
+                app
+            }
             Err(err) => {
                 let mut app = Self::new_demo(cx);
                 app.controller.status_banner = Some(format!(
@@ -100,6 +129,185 @@ impl SignalGpuiApp {
             self.controller.status_banner = Some(err.to_string());
         } else {
             self.controller.status_banner = Some("Device unlinked".to_string());
+        }
+    }
+
+    fn spawn_background_sync(&self, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(15))
+                    .await;
+                let result = this.update(cx, |app, cx| {
+                    app.run_background_sync_tick();
+                    cx.notify();
+                });
+                if result.is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
+    pub fn insert_emoji(&mut self, glyph: &str) {
+        let toned = self
+            .controller
+            .emojis
+            .apply_skin_tone(glyph, self.selected_skin_tone);
+        self.controller.append_emoji_to_composer(&toned);
+        self.controller.emojis.record_recent(&toned);
+    }
+
+    pub fn open_lightbox(&mut self, picture: PictureAttachment) {
+        self.lightbox_picture = Some(picture);
+    }
+
+    pub fn close_lightbox(&mut self) {
+        self.lightbox_picture = None;
+    }
+
+    pub fn typing_subtitle(&self) -> Option<String> {
+        let chat_id = self.controller.active_chat_id.as_deref()?;
+        let typers = self.controller.typing_peers.get(chat_id)?;
+        if typers.is_empty() {
+            return None;
+        }
+        if typers.len() == 1 {
+            Some(format!("{} is typing...", typers[0]))
+        } else {
+            Some(format!("{} are typing...", typers.join(", ")))
+        }
+    }
+
+    pub fn cycle_disappearing_timer(&mut self) {
+        let Some(chat_id) = self.controller.active_chat_id.clone() else {
+            return;
+        };
+        let current = self
+            .controller
+            .active_chat()
+            .ok()
+            .flatten()
+            .and_then(|chat| chat.disappearing_timer_secs);
+        let current_idx = DISAPPEARING_TIMER_PRESETS
+            .iter()
+            .position(|preset| *preset == current)
+            .unwrap_or(0);
+        let next = DISAPPEARING_TIMER_PRESETS[(current_idx + 1) % DISAPPEARING_TIMER_PRESETS.len()];
+        if let Err(err) = self
+            .controller
+            .set_disappearing_timer(&chat_id, next.unwrap_or(0))
+        {
+            self.controller.status_banner = Some(err.to_string());
+        }
+    }
+
+    pub fn toggle_read_receipts(&mut self) {
+        let enabled = !self.controller.read_receipts_enabled;
+        if let Err(err) = self.controller.set_read_receipts_enabled(enabled) {
+            self.controller.status_banner = Some(err.to_string());
+        }
+    }
+
+    pub fn start_editing_message(&mut self, message_id: &str) {
+        let text = self
+            .controller
+            .active_messages()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|msg| msg.id == message_id && !msg.deleted)
+            .and_then(|msg| match msg.body {
+                MessageBody::Text(text) if msg.is_outgoing => Some(text),
+                _ => None,
+            });
+        if let Some(text) = text {
+            self.controller.composer_text = text;
+            self.controller.clear_reply_target();
+            self.controller.active_picker = ActivePicker::None;
+            self.editing_message_id = Some(message_id.to_string());
+        }
+    }
+
+    pub fn cancel_edit(&mut self) {
+        if self.editing_message_id.take().is_some() {
+            self.controller.composer_text.clear();
+        }
+    }
+
+    fn submit_composer(&mut self) {
+        if let Some(message_id) = self.editing_message_id.clone() {
+            let text = self.controller.composer_text.trim().to_string();
+            if text.is_empty() {
+                return;
+            }
+            match self.controller.edit_message(&message_id, &text) {
+                Ok(()) => {
+                    self.editing_message_id = None;
+                    self.controller.composer_text.clear();
+                    self.controller.status_banner = None;
+                }
+                Err(err) => self.controller.status_banner = Some(err.to_string()),
+            }
+            return;
+        }
+        if let Err(err) = self.controller.send_current_composer() {
+            self.controller.status_banner = Some(err.to_string());
+        }
+    }
+
+    fn send_quick_voice_note(&mut self) {
+        if let Err(err) = self
+            .controller
+            .send_voice_note(3, b"OggS\x00signal-rs-quick-voice-note")
+        {
+            self.controller.status_banner = Some(err.to_string());
+        }
+    }
+
+    fn send_file_attachment(&mut self, path: &Path) {
+        if let Err(err) = self.controller.send_file_attachment(path) {
+            self.controller.status_banner = Some(err.to_string());
+        }
+    }
+
+    fn import_sticker_pack_path(&mut self, path: &Path) {
+        let json = match std::fs::read_to_string(path) {
+            Ok(json) => json,
+            Err(err) => {
+                self.controller.status_banner = Some(err.to_string());
+                return;
+            }
+        };
+        match self.controller.import_sticker_pack_json(&json) {
+            Ok(pack) => {
+                self.controller.selected_sticker_pack_id = pack.id;
+                self.controller.status_banner =
+                    Some(format!("Imported sticker pack: {}", pack.title));
+            }
+            Err(err) => self.controller.status_banner = Some(err.to_string()),
+        }
+    }
+
+    pub fn run_background_sync_tick(&mut self) {
+        match self.controller.background_sync_tick() {
+            Ok((_report, events)) => {
+                for NotificationEvent {
+                    chat_title,
+                    sender_name,
+                    preview,
+                    ..
+                } in events
+                {
+                    let _ = notify_rust::Notification::new()
+                        .appname("signal-rs")
+                        .summary(&format!("{chat_title} • {sender_name}"))
+                        .body(&preview)
+                        .show();
+                }
+            }
+            Err(err) => {
+                self.controller.status_banner = Some(format!("Background sync failed: {err}"));
+            }
         }
     }
 
@@ -283,9 +491,7 @@ impl SignalGpuiApp {
     }
 
     pub fn send_composer(&mut self) {
-        if let Err(err) = self.controller.send_current_composer() {
-            self.controller.status_banner = Some(err.to_string());
-        }
+        self.submit_composer();
     }
 
     pub fn attach_sample_picture(&mut self) {
@@ -337,6 +543,32 @@ impl SignalGpuiApp {
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
+        let command = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+        if command && key.eq_ignore_ascii_case("v") {
+            if let Some(item) = cx.read_from_clipboard()
+                && let Some(text) = item.text()
+            {
+                if self.search_focused {
+                    let mut query = self.controller.search_query.clone();
+                    query.push_str(&text);
+                    let _ = self.controller.set_search_query(query);
+                } else {
+                    self.controller.composer_text.push_str(&text);
+                }
+            }
+            cx.notify();
+            return;
+        }
+        if command && key.eq_ignore_ascii_case("c") {
+            let text = if self.search_focused {
+                self.controller.search_query.clone()
+            } else {
+                self.controller.composer_text.clone()
+            };
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            cx.notify();
+            return;
+        }
         if key == "tab" {
             self.search_focused = !self.search_focused;
             cx.notify();
@@ -383,6 +615,9 @@ impl SignalGpuiApp {
                 self.controller.composer_text.pop();
             }
             "escape" => {
+                if self.lightbox_picture.is_some() {
+                    self.close_lightbox();
+                }
                 self.controller.active_picker = ActivePicker::None;
             }
             _ => {
@@ -812,6 +1047,39 @@ impl SignalGpuiApp {
             );
         }
 
+        if msg.deleted {
+            bubble = bubble.child(
+                div()
+                    .text_sm()
+                    .text_color(theme.text_muted)
+                    .child("This message was deleted"),
+            );
+        } else if let Some(reply) = &msg.reply_to {
+            bubble = bubble.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .border_l_2()
+                    .border_color(theme.accent_signal_blue)
+                    .bg(theme.surface_2)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.accent_signal_blue)
+                            .child(reply.sender_name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.text_secondary)
+                            .child(reply.preview_text.clone()),
+                    ),
+            );
+        }
+
         match &msg.body {
             MessageBody::Text(body) => {
                 bubble = bubble.child(
@@ -829,7 +1097,18 @@ impl SignalGpuiApp {
                 let img_path = self.controller.media.path_for(&pic.hash, pic.format);
                 let mut pic_col = div().flex().flex_col().gap_2();
                 if img_path.is_file() {
-                    pic_col = pic_col.child(img(img_path).w(px(240.0)).h(px(135.0)).rounded_md());
+                    let picture = pic.clone();
+                    pic_col = pic_col.child(
+                        img(img_path)
+                            .w(px(240.0))
+                            .h(px(135.0))
+                            .rounded_md()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_lightbox(picture.clone());
+                                cx.notify();
+                            })),
+                    );
                 }
                 if let Some(caption) = &pic.caption {
                     pic_col = pic_col.child(
@@ -889,16 +1168,63 @@ impl SignalGpuiApp {
             MessageBody::File(file) => {
                 bubble = bubble.child(
                     div()
-                        .text_sm()
-                        .child(format!("Attachment: {}", file.filename)),
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .p_2()
+                        .rounded_md()
+                        .bg(theme.surface_2)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.text_primary)
+                                .child(format!("📎 {}", file.filename)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.text_secondary)
+                                .child(format!("{} • {} bytes", file.mime_type, file.size_bytes)),
+                        ),
                 );
             }
             MessageBody::VoiceNote(voice) => {
-                bubble = bubble.child(
-                    div()
-                        .text_sm()
-                        .child(format!("Voice note ({}s)", voice.duration_secs)),
-                );
+                let mut voice_card = div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .p_2()
+                    .rounded_md()
+                    .bg(theme.surface_2)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .child(div().text_sm().child("🎤"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.text_primary)
+                            .child(format!("{}s", voice.duration_secs)),
+                    );
+                let mut bars = div().flex().items_center().gap_1();
+                let heights: Vec<u8> = if voice.waveform.is_empty() {
+                    (0..12).map(|idx| 3 + (idx * 5 % 9) as u8).collect()
+                } else {
+                    voice.waveform.iter().take(12).copied().collect()
+                };
+                for (bar_idx, height) in heights.into_iter().enumerate() {
+                    bars = bars.child(
+                        div()
+                            .id(("voice-bar", bar_idx))
+                            .w(px(2.0))
+                            .h(px(4.0 + (height % 12) as f32))
+                            .rounded_md()
+                            .bg(theme.accent_signal_blue),
+                    );
+                }
+                voice_card = voice_card.child(bars);
+                bubble = bubble.child(voice_card);
             }
         }
 
@@ -917,6 +1243,7 @@ impl SignalGpuiApp {
                 } else {
                     theme.text_muted
                 })
+                .when(msg.edited_at_ms.is_some(), |row| row.child("(edited)"))
                 .child(msg.status.glyph())
                 .child(timestamp),
         );
@@ -975,6 +1302,59 @@ impl SignalGpuiApp {
                 }))
                 .child("+"),
         );
+
+        let reply_id = msg_id.clone();
+        reactions_row = reactions_row.child(
+            div()
+                .id(("reply", idx))
+                .px_1()
+                .text_xs()
+                .text_color(theme.text_secondary)
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Err(err) = this.controller.set_reply_target(&reply_id) {
+                        this.controller.status_banner = Some(err.to_string());
+                    } else {
+                        this.controller.active_picker = ActivePicker::None;
+                    }
+                    cx.notify();
+                }))
+                .child("↩"),
+        );
+        if msg.is_outgoing {
+            let edit_id = msg_id.clone();
+            reactions_row = reactions_row.child(
+                div()
+                    .id(("edit", idx))
+                    .px_1()
+                    .text_xs()
+                    .text_color(theme.text_secondary)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.start_editing_message(&edit_id);
+                        cx.notify();
+                    }))
+                    .child("✎"),
+            );
+            let delete_id = msg_id.clone();
+            reactions_row = reactions_row.child(
+                div()
+                    .id(("delete", idx))
+                    .px_1()
+                    .text_xs()
+                    .text_color(theme.danger)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Err(err) = this.controller.delete_message(&delete_id) {
+                            this.controller.status_banner = Some(err.to_string());
+                        } else if this.editing_message_id.as_deref() == Some(delete_id.as_str()) {
+                            this.cancel_edit();
+                        }
+                        cx.notify();
+                    }))
+                    .child("🗑"),
+            );
+        }
 
         let mut stack = div()
             .flex()
@@ -1051,12 +1431,57 @@ impl SignalGpuiApp {
                     );
                 }
 
+                let mut tones = div().flex().gap_1();
+                for (idx, tone) in SkinTone::ALL.iter().enumerate() {
+                    let active = self.selected_skin_tone == *tone;
+                    let tone_val = *tone;
+                    tones = tones.child(
+                        div()
+                            .id(("tone", idx))
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(if active {
+                                theme.accent_signal_blue
+                            } else {
+                                theme.surface_3
+                            })
+                            .text_sm()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.selected_skin_tone = tone_val;
+                                cx.notify();
+                            }))
+                            .child(tone.swatch()),
+                    );
+                }
+
+                let mut recent = div().flex().gap_1();
+                for (idx, glyph) in self.controller.emojis.recent().iter().take(24).enumerate() {
+                    let glyph = glyph.clone();
+                    let display_glyph = glyph.clone();
+                    recent = recent.child(
+                        div()
+                            .id(("recent-emoji", idx))
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .text_lg()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.insert_emoji(&glyph);
+                                cx.notify();
+                            }))
+                            .child(display_glyph),
+                    );
+                }
+
                 let entries = self
                     .controller
                     .emojis
                     .by_category(self.controller.emoji_category);
-                let mut grid = div().flex().gap_2();
-                for (idx, entry) in entries.into_iter().take(12).enumerate() {
+                let mut grid = div().flex().flex_wrap().gap_2();
+                for (idx, entry) in entries.into_iter().take(80).enumerate() {
                     let glyph = entry.glyph.to_string();
                     grid = grid.child(
                         div()
@@ -1070,10 +1495,14 @@ impl SignalGpuiApp {
                             .text_lg()
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.controller.append_emoji_to_composer(&glyph);
+                                this.insert_emoji(&glyph);
                                 cx.notify();
                             }))
-                            .child(entry.glyph),
+                            .child(
+                                self.controller
+                                    .emojis
+                                    .apply_skin_tone(entry.glyph, self.selected_skin_tone),
+                            ),
                     );
                 }
 
@@ -1089,6 +1518,10 @@ impl SignalGpuiApp {
                         .border_t_1()
                         .border_color(theme.border_subtle)
                         .child(tabs)
+                        .child(tones)
+                        .when(!self.controller.emojis.recent().is_empty(), |picker| {
+                            picker.child(recent)
+                        })
                         .child(grid),
                 )
             }
@@ -1172,6 +1605,27 @@ impl SignalGpuiApp {
                         .border_t_1()
                         .border_color(theme.border_subtle)
                         .child(tabs)
+                        .child(
+                            div()
+                                .id("import-sticker-json")
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(theme.surface_3)
+                                .text_xs()
+                                .text_color(theme.text_secondary)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(path) = rfd::FileDialog::new()
+                                        .add_filter("Sticker JSON", &["json"])
+                                        .pick_file()
+                                    {
+                                        this.import_sticker_pack_path(&path);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("+ Import JSON"),
+                        )
                         .child(grid),
                 )
             }
@@ -1199,6 +1653,18 @@ impl Render for SignalGpuiApp {
             .child(match active_chat {
                 Some(chat) => {
                     let is_group = chat.is_group();
+                    let typing = self.typing_subtitle();
+                    let subtitle = typing.clone().unwrap_or_else(|| {
+                        format!(
+                            "{} • {}",
+                            if is_group {
+                                "Encrypted Group"
+                            } else {
+                                "Encrypted Direct Chat"
+                            },
+                            self.controller.service.backend_name()
+                        )
+                    });
                     div()
                         .flex()
                         .flex_col()
@@ -1211,16 +1677,12 @@ impl Render for SignalGpuiApp {
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(theme.text_secondary)
-                                .child(format!(
-                                    "{} • {}",
-                                    if is_group {
-                                        "Encrypted Group"
-                                    } else {
-                                        "Encrypted Direct Chat"
-                                    },
-                                    self.controller.service.backend_name()
-                                )),
+                                .text_color(if typing.is_some() {
+                                    theme.accent_signal_blue
+                                } else {
+                                    theme.text_secondary
+                                })
+                                .child(subtitle),
                         )
                 }
                 None => div()
@@ -1230,9 +1692,84 @@ impl Render for SignalGpuiApp {
             })
             .child(
                 div()
-                    .text_xs()
-                    .text_color(theme.accent_signal_blue)
-                    .child("🔒 E2EE"),
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child({
+                        let timer_secs = self
+                            .controller
+                            .active_chat()
+                            .ok()
+                            .flatten()
+                            .and_then(|chat| chat.disappearing_timer_secs);
+                        let label = match timer_secs {
+                            Some(30) => "⏱ 30s",
+                            Some(300) => "⏱ 5m",
+                            Some(3600) => "⏱ 1h",
+                            Some(_) => "timer",
+                            None => "⏱ Off",
+                        };
+                        div()
+                            .id("cycle-disappearing")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(if timer_secs.is_some() {
+                                theme.surface_3
+                            } else {
+                                theme.surface_2
+                            })
+                            .text_xs()
+                            .text_color(if timer_secs.is_some() {
+                                theme.accent_signal_blue
+                            } else {
+                                theme.text_secondary
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cycle_disappearing_timer();
+                                cx.notify();
+                            }))
+                            .child(
+                                if let Some(secs) =
+                                    timer_secs.filter(|secs| !matches!(*secs, 30 | 300 | 3600))
+                                {
+                                    format!("⏱ {secs}s")
+                                } else {
+                                    label.to_string()
+                                },
+                            )
+                    })
+                    .child(
+                        div()
+                            .id("toggle-read-receipts")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(theme.surface_2)
+                            .text_xs()
+                            .text_color(if self.controller.read_receipts_enabled {
+                                theme.accent_signal_blue
+                            } else {
+                                theme.text_secondary
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_read_receipts();
+                                cx.notify();
+                            }))
+                            .child(if self.controller.read_receipts_enabled {
+                                "✓✓ On"
+                            } else {
+                                "✓✓ Off"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.accent_signal_blue)
+                            .child("🔒 E2EE"),
+                    ),
             );
 
         let mut feed = div()
@@ -1304,6 +1841,76 @@ impl Render for SignalGpuiApp {
             main_pane = main_pane.child(picker);
         }
 
+        if let Some(reply) = &self.controller.reply_target {
+            main_pane = main_pane.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_4()
+                    .py_2()
+                    .bg(theme.surface_2)
+                    .border_l_2()
+                    .border_color(theme.accent_signal_blue)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.accent_signal_blue)
+                                    .child(format!("Replying to {}", reply.sender_name)),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme.text_primary)
+                                    .child(reply.preview_text.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("cancel-reply")
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(theme.text_secondary)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller.clear_reply_target();
+                                cx.notify();
+                            }))
+                            .child("✕"),
+                    ),
+            );
+        }
+        if let Some(edit_id) = &self.editing_message_id {
+            let edit_id = edit_id.clone();
+            main_pane = main_pane.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_4()
+                    .py_2()
+                    .bg(theme.surface_2)
+                    .text_xs()
+                    .text_color(theme.accent_signal_blue)
+                    .child(format!("Editing message {}", edit_id))
+                    .child(
+                        div()
+                            .id("cancel-edit")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_edit();
+                                cx.notify();
+                            }))
+                            .child("Cancel"),
+                    ),
+            );
+        }
+
         let composer_display: SharedString = if self.controller.composer_text.is_empty() {
             "Type a Signal message (Enter to send)...".into()
         } else {
@@ -1320,6 +1927,36 @@ impl Render for SignalGpuiApp {
             .bg(theme.surface_2)
             .border_t_1()
             .border_color(theme.border_subtle)
+            .child(
+                div()
+                    .id("btn-attach-file")
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(theme.surface_3)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(path) = rfd::FileDialog::new().pick_file() {
+                            this.send_file_attachment(&path);
+                        }
+                        cx.notify();
+                    }))
+                    .child("📎"),
+            )
+            .child(
+                div()
+                    .id("btn-voice-note")
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(theme.surface_3)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.send_quick_voice_note();
+                        cx.notify();
+                    }))
+                    .child("🎤"),
+            )
             .child(
                 div()
                     .id("btn-attach-pic")
@@ -1436,6 +2073,69 @@ impl Render for SignalGpuiApp {
             .child(self.render_sidebar(theme, cx))
             .child(main_pane);
 
+        if let Some(pic) = &self.lightbox_picture {
+            let pic_path = self.controller.media.path_for(&pic.hash, pic.format);
+            let filename = pic.filename.clone();
+            let caption = pic.caption.clone();
+            let dimensions = format!(
+                "{}×{} • {}",
+                pic.width,
+                pic.height,
+                pic.format.display_name()
+            );
+            let mut overlay = div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .p_6()
+                .bg(gpui::rgba(0x000000e8))
+                .child(
+                    div()
+                        .id("close-lightbox")
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(theme.surface_3)
+                        .text_sm()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.close_lightbox();
+                            cx.notify();
+                        }))
+                        .child("Close"),
+                );
+            if pic_path.is_file() {
+                overlay =
+                    overlay.child(img(pic_path).max_w(px(900.0)).max_h(px(560.0)).rounded_md());
+            }
+            overlay = overlay
+                .child(
+                    div()
+                        .text_base()
+                        .text_color(theme.text_primary)
+                        .child(filename),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.text_secondary)
+                        .child(dimensions),
+                );
+            if let Some(caption) = caption {
+                overlay = overlay.child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.text_primary)
+                        .child(caption),
+                );
+            }
+            root = root.child(overlay);
+        }
+
         if let Some(handle) = &self.focus_handle {
             root = root.track_focus(handle);
         }
@@ -1458,6 +2158,137 @@ fn filter_chats(chats: Vec<Chat>, unread_only: bool) -> Vec<Chat> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use signal_core::emoji::{EmojiCategory, SkinTone};
+
+    #[test]
+    fn emoji_categories_skin_tones_and_recents() {
+        let mut app = SignalGpuiApp::new_demo(None);
+        assert_eq!(EmojiCategory::ALL.len(), 9);
+        app.selected_skin_tone = SkinTone::Dark;
+        app.insert_emoji("👍");
+        assert_eq!(app.controller.composer_text, "👍🏿");
+        assert_eq!(
+            app.controller.emojis.recent().first(),
+            Some(&"👍🏿".to_string())
+        );
+    }
+
+    #[test]
+    fn lightbox_open_and_close() {
+        let mut app = SignalGpuiApp::new_demo(None);
+        let pic = PictureAttachment {
+            hash: "test".to_string(),
+            filename: "zoom.png".to_string(),
+            format: signal_core::ImageFormat::Png,
+            width: 640,
+            height: 480,
+            size_bytes: 123,
+            caption: Some("Test caption".to_string()),
+        };
+        app.open_lightbox(pic.clone());
+        assert_eq!(app.lightbox_picture, Some(pic));
+        app.close_lightbox();
+        assert!(app.lightbox_picture.is_none());
+    }
+
+    #[test]
+    fn reply_edit_and_delete_message_state_transitions() {
+        let mut app = SignalGpuiApp::new_demo(None);
+        let message_id = app.controller.active_messages().unwrap()[0].id.clone();
+        app.controller.set_reply_target(&message_id).unwrap();
+        assert!(app.controller.reply_target.is_some());
+        app.controller.clear_reply_target();
+        assert!(app.controller.reply_target.is_none());
+
+        app.controller.set_composer_text("outgoing for edit");
+        app.send_composer();
+        let outgoing = app
+            .controller
+            .active_messages()
+            .unwrap()
+            .last()
+            .unwrap()
+            .id
+            .clone();
+        app.start_editing_message(&outgoing);
+        assert_eq!(app.editing_message_id.as_deref(), Some(outgoing.as_str()));
+        app.controller.set_composer_text("edited GPUI");
+        app.submit_composer();
+        assert!(app.editing_message_id.is_none());
+        assert!(
+            app.controller
+                .store
+                .get_message(&outgoing)
+                .unwrap()
+                .unwrap()
+                .edited_at_ms
+                .is_some()
+        );
+
+        app.controller.delete_message(&outgoing).unwrap();
+        assert!(
+            app.controller
+                .store
+                .get_message(&outgoing)
+                .unwrap()
+                .unwrap()
+                .deleted
+        );
+    }
+
+    #[test]
+    fn header_toggles_and_attachment_sends() {
+        let mut app = SignalGpuiApp::new_demo(None);
+        let chat_id = app.controller.active_chat_id.clone().unwrap();
+
+        for expected in [Some(30), Some(300), Some(3600), None] {
+            app.cycle_disappearing_timer();
+            assert_eq!(
+                app.controller
+                    .active_chat()
+                    .unwrap()
+                    .unwrap()
+                    .disappearing_timer_secs,
+                expected
+            );
+        }
+        assert!(
+            app.controller
+                .active_chat()
+                .unwrap()
+                .unwrap()
+                .disappearing_timer_secs
+                .is_none()
+        );
+        assert_eq!(chat_id, app.controller.active_chat_id.clone().unwrap());
+
+        assert!(app.controller.read_receipts_enabled);
+        app.toggle_read_receipts();
+        assert!(!app.controller.read_receipts_enabled);
+        app.toggle_read_receipts();
+        assert!(app.controller.read_receipts_enabled);
+
+        let voice = app.controller.send_voice_note(3, b"ogg").unwrap();
+        assert!(matches!(voice.body, MessageBody::VoiceNote(_)));
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("test.txt");
+        std::fs::write(&file_path, b"hello").unwrap();
+        let file = app.controller.send_file_attachment(&file_path).unwrap();
+        assert!(matches!(file.body, MessageBody::File(_)));
+    }
+
+    #[test]
+    fn sticker_json_import_and_background_sync_tick() {
+        let mut app = SignalGpuiApp::new_demo(None);
+        let json = r##"{"id":"gpui-pack","title":"GPUI Pack","author":"Test","is_builtin":false,"stickers":[{"id":"one","pack_id":"gpui-pack","emoji":"🦀","label":"Rust","accent_hex":"#2C6BED","image_hash":null}]}"##;
+        let pack = app.controller.import_sticker_pack_json(json).unwrap();
+        assert_eq!(pack.title, "GPUI Pack");
+        app.run_background_sync_tick();
+        assert!(matches!(
+            app.controller.sync_status,
+            SyncStatus::Synced { .. }
+        ));
+    }
 
     #[test]
     fn gpui_app_amoled_theme_and_state_transitions() {
