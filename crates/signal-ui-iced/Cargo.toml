@@ -11,3 +11,5 @@ description = "Native AMOLED Signal Desktop client built with iced 0.14"
 signal-core.workspace = true
 iced.workspace = true
 tempfile.workspace = true
+rfd.workspace = true
+chrono.workspace = true

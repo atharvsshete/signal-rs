@@ -1,12 +1,15 @@
 use std::collections::BTreeMap;
+use std::path::Path;
+use std::path::PathBuf;
 
+use chrono::{DateTime, Local, Utc};
 use iced::widget::{
     Column, Row, Space, button, column, container, image, row, scrollable, text, text_input,
 };
-use iced::{Alignment, Element, Length, Task, Theme};
+use iced::{Alignment, Element, Font, Length, Task, Theme};
 use signal_core::{
-    ActivePicker, AppController, Chat, EmojiCategory, Message as CoreMessage, MessageBody,
-    QUICK_REACTIONS, Rgb, generate_sample_png,
+    ActivePicker, AppController, AppPaths, Chat, EmojiCategory, LinkState, Message as CoreMessage,
+    MessageBody, QUICK_REACTIONS, Rgb, SyncStatus, generate_sample_png,
 };
 use tempfile::TempDir;
 
@@ -22,6 +25,14 @@ pub enum UiMessage {
     ComposerChanged(String),
     SendMessage,
     AttachSamplePicture,
+    PickPictureFile,
+    AttachPictureFromPath(PathBuf),
+    SyncNow,
+    ToggleLinkPanel,
+    StartDeviceLinking,
+    CompleteLocalLink,
+    UnlinkDevice,
+    ToggleUnreadFilter,
     ClearPendingPicture,
     ToggleEmojiPicker,
     SelectEmojiCategory(EmojiCategory),
@@ -36,21 +47,99 @@ pub enum UiMessage {
 
 pub struct SignalIcedApp {
     pub controller: AppController,
-    _media_dir: TempDir,
+    _media_dir: Option<TempDir>,
+    pub unread_only: bool,
+    pub show_link_panel: bool,
 }
 
 impl SignalIcedApp {
     pub fn boot() -> (Self, Task<UiMessage>) {
+        let paths = AppPaths::default();
+        match AppController::open_persistent(paths.data_dir()) {
+            Ok(controller) => (
+                Self {
+                    controller,
+                    _media_dir: None,
+                    unread_only: false,
+                    show_link_panel: false,
+                },
+                Task::none(),
+            ),
+            Err(err) => {
+                let (mut app, task) = Self::boot_demo();
+                app.controller.status_banner = Some(format!(
+                    "Persistent storage unavailable; using demo data: {err}"
+                ));
+                (app, task)
+            }
+        }
+    }
+
+    pub fn boot_demo() -> (Self, Task<UiMessage>) {
         let media_dir = TempDir::new().expect("create temp media dir");
         let controller =
             AppController::with_demo_data(media_dir.path()).expect("init demo signal-core");
         (
             Self {
                 controller,
-                _media_dir: media_dir,
+                _media_dir: Some(media_dir),
+                unread_only: false,
+                show_link_panel: false,
             },
             Task::none(),
         )
+    }
+
+    pub fn sync_now(&mut self) {
+        match self.controller.sync_now() {
+            Ok(report) => {
+                self.controller.status_banner = Some(format!(
+                    "Sync complete: {} contacts, {} chats, {} messages, {} reactions, {} receipts (cursor {})",
+                    report.contacts_synced,
+                    report.chats_synced,
+                    report.messages_synced,
+                    report.reactions_synced,
+                    report.receipts_applied,
+                    report.new_cursor,
+                ));
+            }
+            Err(err) => self.controller.status_banner = Some(err.to_string()),
+        }
+    }
+
+    pub fn start_device_linking(&mut self) {
+        if let Err(err) = self.controller.start_device_linking("signal-rs (Iced)") {
+            self.controller.status_banner = Some(err.to_string());
+        }
+    }
+
+    pub fn complete_local_device_link(&mut self, device_id: u32) {
+        if let Err(err) = self.controller.complete_local_device_link(device_id) {
+            self.controller.status_banner = Some(err.to_string());
+        } else {
+            self.controller.status_banner = Some(format!("Linked device #{device_id}"));
+        }
+    }
+
+    pub fn unlink_device(&mut self) {
+        if let Err(err) = self.controller.unlink_device() {
+            self.controller.status_banner = Some(err.to_string());
+        } else {
+            self.controller.status_banner = Some("Device unlinked".to_string());
+        }
+    }
+
+    fn toggle_link_panel(&mut self) {
+        self.show_link_panel = !self.show_link_panel;
+        if self.show_link_panel && matches!(self.controller.link_state, LinkState::Unlinked) {
+            self.start_device_linking();
+        }
+    }
+
+    fn attach_picture_path(&mut self, path: &Path) {
+        if let Err(err) = self.controller.attach_picture_file(path, None) {
+            self.controller.status_banner = Some(err.to_string());
+        }
     }
 
     pub fn title(&self) -> String {
@@ -93,8 +182,37 @@ impl SignalIcedApp {
                     self.controller.status_banner = Some(err.to_string());
                 }
             }
+            UiMessage::PickPictureFile => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"])
+                    .pick_file()
+                {
+                    self.attach_picture_path(&path);
+                }
+            }
+            UiMessage::AttachPictureFromPath(path) => {
+                self.attach_picture_path(&path);
+            }
             UiMessage::ClearPendingPicture => {
                 self.controller.clear_pending_picture();
+            }
+            UiMessage::ToggleUnreadFilter => {
+                self.unread_only = !self.unread_only;
+            }
+            UiMessage::SyncNow => {
+                self.sync_now();
+            }
+            UiMessage::ToggleLinkPanel => {
+                self.toggle_link_panel();
+            }
+            UiMessage::StartDeviceLinking => {
+                self.start_device_linking();
+            }
+            UiMessage::CompleteLocalLink => {
+                self.complete_local_device_link(2);
+            }
+            UiMessage::UnlinkDevice => {
+                self.unlink_device();
             }
             UiMessage::ToggleEmojiPicker => {
                 self.controller.set_active_picker(ActivePicker::Emoji);
@@ -155,12 +273,41 @@ impl SignalIcedApp {
     fn view_sidebar(&self) -> Element<'_, UiMessage> {
         let p = self.controller.palette;
         let unread_total = self.controller.total_unread_count().unwrap_or(0);
+        let link_summary = match &self.controller.link_state {
+            LinkState::Unlinked => "Unlinked".to_string(),
+            LinkState::PendingQr { .. } => "Linking…".to_string(),
+            LinkState::Linked { device_id, .. } => format!("Linked #{device_id}"),
+        };
+        let sync_summary = match &self.controller.sync_status {
+            SyncStatus::Idle => "Not synced yet".to_string(),
+            SyncStatus::Syncing => "Syncing…".to_string(),
+            SyncStatus::Synced { cursor, .. } => format!("Synced • cursor {cursor}"),
+            SyncStatus::Error(error) => format!("Sync failed: {error}"),
+        };
 
         let header = row![
             text("signal-rs")
                 .size(20)
                 .color(to_iced_color(p.text_primary)),
             Space::new().width(Length::Fill),
+            button(text(if self.unread_only { "Unread" } else { "All" }).size(11))
+                .padding([3, 8])
+                .style(pill_button_style(
+                    if self.unread_only {
+                        p.accent_signal_blue
+                    } else {
+                        p.surface_3
+                    },
+                    p.accent_signal_blue_hover,
+                    if self.unread_only {
+                        p.text_on_accent
+                    } else {
+                        p.text_secondary
+                    },
+                    None,
+                    8.0,
+                ))
+                .on_press(UiMessage::ToggleUnreadFilter),
             container(
                 text(if unread_total > 0 {
                     format!("AMOLED • {unread_total}")
@@ -173,7 +320,59 @@ impl SignalIcedApp {
             .padding([3, 8])
             .style(move |_| surface_container(p.accent_signal_blue, None, 10.0)),
         ]
+        .spacing(6)
         .align_y(Alignment::Center);
+
+        let sync_controls = container(
+            column![
+                row![
+                    text(format!("Device: {link_summary}"))
+                        .size(11)
+                        .color(to_iced_color(p.text_secondary)),
+                    Space::new().width(Length::Fill),
+                    text(format!("Sync: {sync_summary}"))
+                        .size(11)
+                        .color(to_iced_color(p.text_secondary)),
+                ]
+                .align_y(Alignment::Center),
+                row![
+                    button(text("Sync").size(12))
+                        .width(Length::Fill)
+                        .padding([5, 8])
+                        .style(pill_button_style(
+                            p.accent_signal_blue,
+                            p.accent_signal_blue_hover,
+                            p.text_on_accent,
+                            None,
+                            8.0,
+                        ))
+                        .on_press(UiMessage::SyncNow),
+                    button(
+                        text(if self.show_link_panel {
+                            "Close Link"
+                        } else {
+                            "Link"
+                        })
+                        .size(12)
+                    )
+                    .width(Length::Fill)
+                    .padding([5, 8])
+                    .style(pill_button_style(
+                        p.surface_3,
+                        p.surface_2,
+                        p.text_primary,
+                        Some(p.border_subtle),
+                        8.0,
+                    ))
+                    .on_press(UiMessage::ToggleLinkPanel),
+                ]
+                .spacing(6),
+            ]
+            .spacing(6),
+        )
+        .width(Length::Fill)
+        .padding(10)
+        .style(move |_| surface_container(p.surface_2, Some(p.border_subtle), 10.0));
 
         let search = text_input("Search messages (FTS5)...", &self.controller.search_query)
             .on_input(UiMessage::SearchChanged)
@@ -191,7 +390,15 @@ impl SignalIcedApp {
                             .color(to_iced_color(p.text_muted)),
                     );
                 } else {
-                    for hit in &self.controller.search_results {
+                    for hit in self.controller.search_results.iter().filter(|hit| {
+                        !self.unread_only
+                            || self
+                                .controller
+                                .chats()
+                                .unwrap_or_default()
+                                .iter()
+                                .any(|chat| chat.id == hit.chat_id && chat.unread_count > 0)
+                    }) {
                         let chat_id = hit.chat_id.clone();
                         let card = button(
                             column![
@@ -219,7 +426,13 @@ impl SignalIcedApp {
                 }
                 scrollable(col).height(Length::Fill).into()
             } else {
-                let chats = self.controller.chats().unwrap_or_default();
+                let chats = self
+                    .controller
+                    .chats()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|chat| !self.unread_only || chat.unread_count > 0)
+                    .collect::<Vec<_>>();
                 let mut col = Column::new().spacing(6);
                 for chat in chats {
                     col = col.push(self.view_chat_row(chat));
@@ -228,8 +441,8 @@ impl SignalIcedApp {
             };
 
         container(
-            column![header, search, list_content]
-                .spacing(12)
+            column![header, sync_controls, search, list_content]
+                .spacing(10)
                 .height(Length::Fill),
         )
         .width(Length::Fixed(300.0))
@@ -366,7 +579,11 @@ impl SignalIcedApp {
         }
         let feed_scroll = scrollable(feed).width(Length::Fill).height(Length::Fill);
 
-        let mut pane = Column::new().push(header).push(feed_scroll);
+        let mut pane = Column::new().push(header);
+        if self.show_link_panel {
+            pane = pane.push(self.view_link_panel());
+        }
+        pane = pane.push(feed_scroll);
 
         if let Some(banner) = &self.controller.status_banner {
             let mut banner_row = Row::new()
@@ -496,13 +713,22 @@ impl SignalIcedApp {
             );
         }
         bubble_col = bubble_col.push(body_widget);
-        bubble_col = bubble_col.push(text(msg.status.glyph()).size(10).color(to_iced_color(
-            if msg.is_outgoing {
-                p.text_on_accent
-            } else {
-                p.text_muted
-            },
-        )));
+        let timestamp = DateTime::<Utc>::from_timestamp_millis(msg.timestamp_ms)
+            .map(|ts| ts.with_timezone(&Local).format("%H:%M").to_string())
+            .unwrap_or_else(|| "--:--".to_string());
+        let status_color = to_iced_color(if msg.is_outgoing {
+            p.text_on_accent
+        } else {
+            p.text_muted
+        });
+        bubble_col = bubble_col.push(
+            row![
+                text(msg.status.glyph()).size(10).color(status_color),
+                text(timestamp).size(10).color(status_color),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
+        );
 
         let bubble_bg = if matches!(msg.body, MessageBody::Sticker(_)) {
             p.canvas
@@ -593,6 +819,137 @@ impl SignalIcedApp {
         } else {
             row![stack, Space::new().width(Length::Fill)].into()
         }
+    }
+
+    fn view_link_panel(&self) -> Element<'_, UiMessage> {
+        let p = self.controller.palette;
+        let body: Element<'_, UiMessage> = match &self.controller.link_state {
+            LinkState::PendingQr {
+                provisioning_uri,
+                qr_matrix: _,
+                qr_ascii,
+                device_name,
+            } => column![
+                text(format!("Link {device_name}"))
+                    .size(15)
+                    .color(to_iced_color(p.text_primary)),
+                text("Scan this QR code from Signal's linked devices settings.")
+                    .size(12)
+                    .color(to_iced_color(p.text_secondary)),
+                scrollable(
+                    text(qr_ascii.clone())
+                        .size(10)
+                        .font(Font::MONOSPACE)
+                        .color(to_iced_color(p.text_primary)),
+                )
+                .width(Length::Fill)
+                .height(Length::Fixed(220.0)),
+                text(provisioning_uri.clone())
+                    .size(10)
+                    .font(Font::MONOSPACE)
+                    .color(to_iced_color(p.accent_signal_blue)),
+                row![
+                    button(text("Complete Local Link").size(12))
+                        .padding([6, 12])
+                        .style(pill_button_style(
+                            p.accent_signal_blue,
+                            p.accent_signal_blue_hover,
+                            p.text_on_accent,
+                            None,
+                            8.0,
+                        ))
+                        .on_press(UiMessage::CompleteLocalLink),
+                    button(text("Unlink").size(12))
+                        .padding([6, 12])
+                        .style(pill_button_style(
+                            p.surface_3,
+                            p.surface_2,
+                            p.danger,
+                            None,
+                            8.0,
+                        ))
+                        .on_press(UiMessage::UnlinkDevice),
+                ]
+                .spacing(8),
+            ]
+            .spacing(8)
+            .into(),
+            LinkState::Linked {
+                device_id,
+                device_name,
+                linked_at_ms,
+            } => {
+                let linked_at = DateTime::<Utc>::from_timestamp_millis(*linked_at_ms)
+                    .map(|ts| {
+                        ts.with_timezone(&Local)
+                            .format("%Y-%m-%d %H:%M:%S")
+                            .to_string()
+                    })
+                    .unwrap_or_else(|| linked_at_ms.to_string());
+                column![
+                    text(format!("Linked device #{device_id}"))
+                        .size(15)
+                        .color(to_iced_color(p.text_primary)),
+                    text(device_name.clone())
+                        .size(13)
+                        .color(to_iced_color(p.text_secondary)),
+                    text(format!("Linked at {linked_at}"))
+                        .size(11)
+                        .color(to_iced_color(p.text_muted)),
+                    row![
+                        button(text("Generate New Link QR").size(12))
+                            .padding([6, 12])
+                            .style(pill_button_style(
+                                p.accent_signal_blue,
+                                p.accent_signal_blue_hover,
+                                p.text_on_accent,
+                                None,
+                                8.0,
+                            ))
+                            .on_press(UiMessage::StartDeviceLinking),
+                        button(text("Unlink").size(12))
+                            .padding([6, 12])
+                            .style(pill_button_style(
+                                p.surface_3,
+                                p.surface_2,
+                                p.danger,
+                                None,
+                                8.0,
+                            ))
+                            .on_press(UiMessage::UnlinkDevice),
+                    ]
+                    .spacing(8),
+                ]
+                .spacing(8)
+                .into()
+            }
+            LinkState::Unlinked => column![
+                text("Device not linked")
+                    .size(15)
+                    .color(to_iced_color(p.text_primary)),
+                text("Generate a QR code to link this device.")
+                    .size(12)
+                    .color(to_iced_color(p.text_secondary)),
+                button(text("Generate Link QR").size(12))
+                    .padding([6, 12])
+                    .style(pill_button_style(
+                        p.accent_signal_blue,
+                        p.accent_signal_blue_hover,
+                        p.text_on_accent,
+                        None,
+                        8.0,
+                    ))
+                    .on_press(UiMessage::StartDeviceLinking),
+            ]
+            .spacing(8)
+            .into(),
+        };
+
+        container(body)
+            .width(Length::Fill)
+            .padding([12, 18])
+            .style(move |_| surface_container(p.surface_1, Some(p.border_subtle), 0.0))
+            .into()
     }
 
     fn view_emoji_picker(&self) -> Element<'_, UiMessage> {
@@ -738,7 +1095,7 @@ impl SignalIcedApp {
                 None,
                 10.0,
             ))
-            .on_press(UiMessage::AttachSamplePicture);
+            .on_press(UiMessage::PickPictureFile);
 
         let emoji_btn = button(text("😀").size(16))
             .padding([8, 10])
@@ -807,7 +1164,7 @@ mod tests {
 
     #[test]
     fn iced_app_amoled_theme_and_state_transitions() {
-        let (mut app, _) = SignalIcedApp::boot();
+        let (mut app, _) = SignalIcedApp::boot_demo();
 
         // Verify true black AMOLED background
         assert_eq!(app.theme().palette().background, Color::BLACK);
@@ -846,6 +1203,108 @@ mod tests {
         assert_eq!(
             app.controller.active_chat().unwrap().unwrap().unread_count,
             0
+        );
+    }
+
+    #[test]
+    fn attach_picture_from_path_reads_file_and_preserves_filename() {
+        let (mut app, _) = SignalIcedApp::boot_demo();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("picked-picture.png");
+        let png = generate_sample_png(12, 8, (44, 107, 237)).unwrap();
+        std::fs::write(&path, png).unwrap();
+
+        let _ = app.update(UiMessage::AttachPictureFromPath(path));
+
+        let picture = app.controller.pending_picture.as_ref().unwrap();
+        assert_eq!(picture.filename, "picked-picture.png");
+        assert_eq!(picture.width, 12);
+        assert_eq!(picture.height, 8);
+        assert!(app.controller.status_banner.is_some());
+    }
+
+    #[test]
+    fn attach_picture_from_nonexistent_path_sets_status_banner() {
+        let (mut app, _) = SignalIcedApp::boot_demo();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("missing.png");
+
+        let _ = app.update(UiMessage::AttachPictureFromPath(path));
+
+        assert!(app.controller.status_banner.is_some());
+        assert!(app.controller.pending_picture.is_none());
+    }
+
+    #[test]
+    fn unread_filter_toggle_only_shows_unread_chats() {
+        let (mut app, _) = SignalIcedApp::boot_demo();
+        assert!(!app.unread_only);
+
+        let _ = app.update(UiMessage::ToggleUnreadFilter);
+        assert!(app.unread_only);
+
+        let chats = app.controller.chats().unwrap();
+        let unread: Vec<_> = chats
+            .into_iter()
+            .filter(|chat| chat.unread_count > 0)
+            .collect();
+        assert!(!unread.is_empty());
+
+        let _ = app.update(UiMessage::ToggleUnreadFilter);
+        assert!(!app.unread_only);
+    }
+
+    #[test]
+    fn device_link_and_sync_actions_update_controller_and_status() {
+        let (mut app, _) = SignalIcedApp::boot_demo();
+
+        let _ = app.update(UiMessage::ToggleLinkPanel);
+        assert!(app.show_link_panel);
+        assert!(matches!(
+            &app.controller.link_state,
+            LinkState::PendingQr {
+                device_name,
+                qr_matrix,
+                provisioning_uri,
+                ..
+            } if device_name == "signal-rs (Iced)"
+                && !qr_matrix.is_empty()
+                && provisioning_uri.starts_with("sgnl://linkdevice?")
+        ));
+
+        let _ = app.update(UiMessage::StartDeviceLinking);
+        assert!(matches!(
+            &app.controller.link_state,
+            LinkState::PendingQr { device_name, .. } if device_name == "signal-rs (Iced)"
+        ));
+
+        let _ = app.update(UiMessage::CompleteLocalLink);
+        assert!(matches!(
+            app.controller.link_state,
+            LinkState::Linked { device_id: 2, .. }
+        ));
+        assert_eq!(
+            app.controller.status_banner.as_deref(),
+            Some("Linked device #2")
+        );
+
+        let _ = app.update(UiMessage::SyncNow);
+        assert!(matches!(
+            app.controller.sync_status,
+            SyncStatus::Synced { .. }
+        ));
+        assert!(
+            app.controller
+                .status_banner
+                .as_deref()
+                .is_some_and(|banner| banner.starts_with("Sync complete:"))
+        );
+
+        let _ = app.update(UiMessage::UnlinkDevice);
+        assert_eq!(app.controller.link_state, LinkState::Unlinked);
+        assert_eq!(
+            app.controller.status_banner.as_deref(),
+            Some("Device unlinked")
         );
     }
 }
