@@ -7,6 +7,8 @@ pub struct Contact {
     pub phone_number: Option<String>,
     pub avatar_hex: String,
     pub is_self: bool,
+    #[serde(default)]
+    pub blocked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +28,8 @@ pub struct Chat {
     pub avatar_hex: String,
     pub pinned: bool,
     pub muted: bool,
+    #[serde(default)]
+    pub archived: bool,
     #[serde(default)]
     pub disappearing_timer_secs: Option<u64>,
 }
@@ -102,6 +106,10 @@ pub struct PictureAttachment {
     pub height: u32,
     pub size_bytes: u64,
     pub caption: Option<String>,
+    #[serde(default)]
+    pub view_once: bool,
+    #[serde(default)]
+    pub viewed_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,12 +140,38 @@ pub struct StickerRef {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollOption {
+    pub text: String,
+    #[serde(default)]
+    pub voter_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Poll {
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<PollOption>,
+    #[serde(default)]
+    pub allow_multiple: bool,
+    #[serde(default)]
+    pub closed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkPreview {
+    pub url: String,
+    pub domain: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MessageBody {
     Text(String),
     Picture(PictureAttachment),
     Sticker(StickerRef),
     File(FileAttachment),
     VoiceNote(VoiceNoteAttachment),
+    Poll(Poll),
 }
 
 impl MessageBody {
@@ -151,6 +185,13 @@ impl MessageBody {
             Self::Sticker(sticker) => format!("{} Sticker: {}", sticker.emoji, sticker.label),
             Self::File(file) => format!("📎 {}", file.filename),
             Self::VoiceNote(voice) => format!("🎤 Voice note ({}s)", voice.duration_secs),
+            Self::Poll(poll) => {
+                if poll.closed {
+                    format!("📊 Poll (closed): {}", poll.question)
+                } else {
+                    format!("📊 Poll: {}", poll.question)
+                }
+            }
         }
     }
 
@@ -171,6 +212,11 @@ impl MessageBody {
                 "{} voice note {} seconds",
                 voice.filename, voice.duration_secs
             ),
+            Self::Poll(poll) => {
+                let mut parts = vec!["poll".to_string(), poll.question.clone()];
+                parts.extend(poll.options.iter().map(|opt| opt.text.clone()));
+                parts.join(" ")
+            }
         }
     }
 
@@ -181,8 +227,75 @@ impl MessageBody {
             Self::Sticker(_) => "sticker",
             Self::File(_) => "file",
             Self::VoiceNote(_) => "voice_note",
+            Self::Poll(_) => "poll",
         }
     }
+}
+
+/// Deterministically extracts a link preview from the first URL in a text message.
+pub fn extract_link_preview(body: &MessageBody) -> Option<LinkPreview> {
+    let MessageBody::Text(text) = body else {
+        return None;
+    };
+    link_preview_from_text(text)
+}
+
+pub fn link_preview_from_text(text: &str) -> Option<LinkPreview> {
+    let https = text.find("https://");
+    let http = text.find("http://");
+    let start = match (https, http) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    let rest = &text[start..];
+    let end = rest
+        .char_indices()
+        .find(|(_, ch)| ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\''))
+        .map(|(idx, _)| idx)
+        .unwrap_or(rest.len());
+    let raw = rest[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}']);
+    let after_scheme = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("http://"))?;
+    let host_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let host = &after_scheme[..host_end];
+    if host.is_empty() {
+        return None;
+    }
+    let domain = host.to_ascii_lowercase();
+    let path_and_rest = &after_scheme[host_end..];
+    let path = path_and_rest.split(['?', '#']).next().unwrap_or("");
+    let title = path
+        .split('/')
+        .rev()
+        .find(|segment| !segment.is_empty())
+        .map(|segment| {
+            let spaced = segment.replace(['-', '_'], " ");
+            spaced
+                .split_whitespace()
+                .map(|word| {
+                    let mut chars = word.chars();
+                    match chars.next() {
+                        Some(first) => {
+                            format!("{}{}", first.to_uppercase(), chars.as_str())
+                        }
+                        None => String::new(),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| domain.clone());
+    Some(LinkPreview {
+        url: raw.to_string(),
+        domain,
+        title,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,6 +366,10 @@ pub struct Message {
     pub deleted: bool,
     #[serde(default)]
     pub expires_at_ms: Option<i64>,
+    #[serde(default)]
+    pub forwarded: bool,
+    #[serde(default)]
+    pub link_preview: Option<LinkPreview>,
 }
 
 /// Signal Desktop-style safety number for verifying a chat peer.

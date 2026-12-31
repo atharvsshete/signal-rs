@@ -17,6 +17,8 @@ fn direct_chat(id: &str, title: &str, last_message_at: Option<i64>) -> Chat {
         avatar_hex: "#2C6BED".into(),
         pinned: false,
         muted: false,
+        archived: false,
+
         disappearing_timer_secs: None,
     }
 }
@@ -36,6 +38,8 @@ fn incoming(id: &str, chat_id: &str, text: &str) -> Message {
         edited_at_ms: None,
         deleted: false,
         expires_at_ms: None,
+        forwarded: false,
+        link_preview: None,
     }
 }
 
@@ -46,6 +50,7 @@ fn self_contact() -> Contact {
         phone_number: Some("+1-555-0100".into()),
         avatar_hex: "#2C6BED".into(),
         is_self: true,
+        blocked: false,
     }
 }
 

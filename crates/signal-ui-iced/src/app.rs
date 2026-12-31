@@ -1252,6 +1252,28 @@ impl SignalIcedApp {
                     })
                     .into()
                 }
+                MessageBody::Poll(poll) => {
+                    let title = if poll.closed {
+                        format!("📊 {} (closed)", poll.question)
+                    } else {
+                        format!("📊 {}", poll.question)
+                    };
+                    let mut col =
+                        column![text(title).size(13).color(to_iced_color(text_fg))].spacing(3);
+                    for option in &poll.options {
+                        col = col.push(
+                            text(format!(
+                                "{} — {} vote{}",
+                                option.text,
+                                option.voter_ids.len(),
+                                if option.voter_ids.len() == 1 { "" } else { "s" }
+                            ))
+                            .size(12)
+                            .color(to_iced_color(sub_fg)),
+                        );
+                    }
+                    col.into()
+                }
             }
         };
 

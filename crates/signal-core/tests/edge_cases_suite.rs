@@ -28,6 +28,8 @@ fn test_chat(id: &str) -> Chat {
         avatar_hex: "#2C6BED".into(),
         pinned: false,
         muted: false,
+        archived: false,
+
         disappearing_timer_secs: None,
     }
 }

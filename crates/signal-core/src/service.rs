@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::{CoreError, CoreResult};
-use crate::models::{Chat, Contact, DeliveryStatus, Message, MessageBody};
+use crate::models::{Chat, Contact, DeliveryStatus, Message, MessageBody, extract_link_preview};
 use crate::sync::SyncDelta;
 
 #[allow(clippy::large_enum_variant)]
@@ -109,6 +109,7 @@ impl LocalSignalService {
         timestamp_ms: i64,
     ) -> Message {
         self.next_seq += 1;
+        let link_preview = extract_link_preview(&body);
         let msg = Message {
             id: format!("in-{:06}-{}", self.next_seq, Uuid::new_v4().simple()),
             chat_id: chat_id.into(),
@@ -123,6 +124,8 @@ impl LocalSignalService {
             edited_at_ms: None,
             deleted: false,
             expires_at_ms: None,
+            forwarded: false,
+            link_preview,
         };
         self.incoming
             .push_back(IncomingEvent::MessageReceived(msg.clone()));
@@ -177,6 +180,7 @@ impl SignalService for LocalSignalService {
         timestamp_ms: i64,
     ) -> CoreResult<Message> {
         self.next_seq += 1;
+        let link_preview = extract_link_preview(&body);
         let msg = Message {
             id: format!("out-{:06}-{}", self.next_seq, Uuid::new_v4().simple()),
             chat_id: chat_id.to_string(),
@@ -191,6 +195,8 @@ impl SignalService for LocalSignalService {
             edited_at_ms: None,
             deleted: false,
             expires_at_ms: None,
+            forwarded: false,
+            link_preview,
         };
         self.sent_log.push(msg.clone());
         Ok(msg)

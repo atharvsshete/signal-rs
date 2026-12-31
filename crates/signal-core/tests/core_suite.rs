@@ -43,6 +43,8 @@ fn chat_1on1_and_group_send_receive_unread_and_ordering() {
         avatar_hex: "#2C6BED".into(),
         pinned: false,
         muted: false,
+        archived: false,
+
         disappearing_timer_secs: None,
     };
     let group = Chat {
@@ -57,6 +59,8 @@ fn chat_1on1_and_group_send_receive_unread_and_ordering() {
         avatar_hex: "#EA580C".into(),
         pinned: false,
         muted: false,
+        archived: false,
+
         disappearing_timer_secs: None,
     };
 
@@ -90,6 +94,8 @@ fn chat_1on1_and_group_send_receive_unread_and_ordering() {
             edited_at_ms: None,
             deleted: false,
             expires_at_ms: None,
+            forwarded: false,
+            link_preview: None,
         };
         ctrl.receive_incoming_event(IncomingEvent::MessageReceived(incoming))
             .unwrap();
@@ -126,6 +132,8 @@ fn chat_1on1_and_group_send_receive_unread_and_ordering() {
         edited_at_ms: None,
         deleted: false,
         expires_at_ms: None,
+        forwarded: false,
+        link_preview: None,
     };
     ctrl.receive_incoming_event(IncomingEvent::MessageReceived(older))
         .unwrap();
@@ -640,6 +648,7 @@ fn sync_engine_applies_delta_deduplicates_and_persists_cursor() {
         phone_number: Some("+1-555-0101".into()),
         avatar_hex: "#2C6BED".into(),
         is_self: false,
+        blocked: false,
     };
     let bob = Contact {
         id: "contact-bob".into(),
@@ -647,6 +656,7 @@ fn sync_engine_applies_delta_deduplicates_and_persists_cursor() {
         phone_number: Some("+1-555-0102".into()),
         avatar_hex: "#7C3AED".into(),
         is_self: false,
+        blocked: false,
     };
     let active_chat = Chat {
         id: "sync-active".into(),
@@ -660,6 +670,8 @@ fn sync_engine_applies_delta_deduplicates_and_persists_cursor() {
         avatar_hex: "#2C6BED".into(),
         pinned: false,
         muted: false,
+        archived: false,
+
         disappearing_timer_secs: None,
     };
     let inactive_chat = Chat {
@@ -674,6 +686,8 @@ fn sync_engine_applies_delta_deduplicates_and_persists_cursor() {
         avatar_hex: "#7C3AED".into(),
         pinned: false,
         muted: false,
+        archived: false,
+
         disappearing_timer_secs: None,
     };
     let msg_active = Message {
@@ -694,6 +708,8 @@ fn sync_engine_applies_delta_deduplicates_and_persists_cursor() {
         edited_at_ms: None,
         deleted: false,
         expires_at_ms: None,
+        forwarded: false,
+        link_preview: None,
     };
     let msg_inactive = Message {
         id: "sync-msg-inactive".into(),
@@ -709,6 +725,8 @@ fn sync_engine_applies_delta_deduplicates_and_persists_cursor() {
         edited_at_ms: None,
         deleted: false,
         expires_at_ms: None,
+        forwarded: false,
+        link_preview: None,
     };
 
     let cursor = svc.enqueue_sync_batch(
@@ -741,6 +759,7 @@ fn sync_engine_applies_delta_deduplicates_and_persists_cursor() {
         phone_number: Some("+1-555-0100".into()),
         avatar_hex: "#2C6BED".into(),
         is_self: true,
+        blocked: false,
     };
     let mut ctrl = AppController::new(store, media, Box::new(svc), self_contact).unwrap();
     ctrl.active_chat_id = Some(active_chat.id.clone());

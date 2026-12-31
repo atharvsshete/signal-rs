@@ -8,7 +8,8 @@ use uuid::Uuid;
 
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
-    Chat, ChatKind, Contact, DeliveryStatus, Message, MessageBody, Reaction, ReplyQuote, SearchHit,
+    Chat, ChatKind, Contact, DeliveryStatus, LinkPreview, Message, MessageBody, Reaction,
+    ReplyQuote, SearchHit, extract_link_preview,
 };
 
 /// Platform-aware application data paths with a safe local fallback.
@@ -106,7 +107,8 @@ impl LocalStore {
                 name TEXT NOT NULL,
                 phone_number TEXT,
                 avatar_hex TEXT NOT NULL,
-                is_self INTEGER NOT NULL DEFAULT 0
+                is_self INTEGER NOT NULL DEFAULT 0,
+                blocked INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS chats (
@@ -119,6 +121,7 @@ impl LocalStore {
                 avatar_hex TEXT NOT NULL,
                 pinned INTEGER NOT NULL DEFAULT 0,
                 muted INTEGER NOT NULL DEFAULT 0,
+                archived INTEGER NOT NULL DEFAULT 0,
                 disappearing_timer_secs INTEGER
             );
 
@@ -136,7 +139,9 @@ impl LocalStore {
                 reply_json TEXT,
                 edited_at_ms INTEGER,
                 deleted INTEGER NOT NULL DEFAULT 0,
-                expires_at_ms INTEGER
+                expires_at_ms INTEGER,
+                forwarded INTEGER NOT NULL DEFAULT 0,
+                link_preview_json TEXT
             );
 
             CREATE INDEX IF NOT EXISTS idx_messages_chat_time
@@ -163,11 +168,15 @@ impl LocalStore {
             );
             ",
         )?;
+        self.ensure_column("contacts", "blocked", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("chats", "archived", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("chats", "disappearing_timer_secs", "INTEGER")?;
         self.ensure_column("messages", "reply_json", "TEXT")?;
         self.ensure_column("messages", "edited_at_ms", "INTEGER")?;
         self.ensure_column("messages", "deleted", "INTEGER NOT NULL DEFAULT 0")?;
         self.ensure_column("messages", "expires_at_ms", "INTEGER")?;
+        self.ensure_column("messages", "forwarded", "INTEGER NOT NULL DEFAULT 0")?;
+        self.ensure_column("messages", "link_preview_json", "TEXT")?;
         Ok(())
     }
 
@@ -220,27 +229,52 @@ impl LocalStore {
 
     pub fn upsert_contact(&self, contact: &Contact) -> CoreResult<()> {
         self.conn.execute(
-            "INSERT INTO contacts (id, name, phone_number, avatar_hex, is_self)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO contacts (id, name, phone_number, avatar_hex, is_self, blocked)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 phone_number = excluded.phone_number,
                 avatar_hex = excluded.avatar_hex,
-                is_self = excluded.is_self",
+                is_self = excluded.is_self,
+                blocked = excluded.blocked",
             params![
                 contact.id,
                 contact.name,
                 contact.phone_number,
                 contact.avatar_hex,
                 i32::from(contact.is_self),
+                i32::from(contact.blocked),
             ],
         )?;
         Ok(())
     }
 
+    pub fn get_contact(&self, contact_id: &str) -> CoreResult<Option<Contact>> {
+        let contact = self
+            .conn
+            .query_row(
+                "SELECT id, name, phone_number, avatar_hex, is_self, blocked
+                 FROM contacts WHERE id = ?1",
+                params![contact_id],
+                |row| {
+                    Ok(Contact {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        phone_number: row.get(2)?,
+                        avatar_hex: row.get(3)?,
+                        is_self: row.get::<_, i32>(4)? != 0,
+                        blocked: row.get::<_, i32>(5)? != 0,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(contact)
+    }
+
     pub fn list_contacts(&self) -> CoreResult<Vec<Contact>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, phone_number, avatar_hex, is_self FROM contacts ORDER BY name ASC",
+            "SELECT id, name, phone_number, avatar_hex, is_self, blocked
+             FROM contacts ORDER BY name ASC",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(Contact {
@@ -249,6 +283,7 @@ impl LocalStore {
                 phone_number: row.get(2)?,
                 avatar_hex: row.get(3)?,
                 is_self: row.get::<_, i32>(4)? != 0,
+                blocked: row.get::<_, i32>(5)? != 0,
             })
         })?;
         let mut contacts = Vec::new();
@@ -261,8 +296,8 @@ impl LocalStore {
     pub fn upsert_chat(&self, chat: &Chat) -> CoreResult<()> {
         let kind_json = serde_json::to_string(&chat.kind)?;
         self.conn.execute(
-            "INSERT INTO chats (id, title, kind_json, unread_count, last_message_preview, last_message_at, avatar_hex, pinned, muted, disappearing_timer_secs)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "INSERT INTO chats (id, title, kind_json, unread_count, last_message_preview, last_message_at, avatar_hex, pinned, muted, archived, disappearing_timer_secs)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 kind_json = excluded.kind_json,
@@ -272,6 +307,7 @@ impl LocalStore {
                 avatar_hex = excluded.avatar_hex,
                 pinned = excluded.pinned,
                 muted = excluded.muted,
+                archived = excluded.archived,
                 disappearing_timer_secs = excluded.disappearing_timer_secs",
             params![
                 chat.id,
@@ -283,6 +319,7 @@ impl LocalStore {
                 chat.avatar_hex,
                 i32::from(chat.pinned),
                 i32::from(chat.muted),
+                i32::from(chat.archived),
                 chat.disappearing_timer_secs.map(|v| v as i64),
             ],
         )?;
@@ -291,7 +328,7 @@ impl LocalStore {
 
     pub fn get_chat(&self, chat_id: &str) -> CoreResult<Option<Chat>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, title, kind_json, unread_count, last_message_preview, last_message_at, avatar_hex, pinned, muted, disappearing_timer_secs
+            "SELECT id, title, kind_json, unread_count, last_message_preview, last_message_at, avatar_hex, pinned, muted, archived, disappearing_timer_secs
              FROM chats WHERE id = ?1",
         )?;
         let row = stmt
@@ -307,7 +344,8 @@ impl LocalStore {
                     row.get::<_, String>(6)?,
                     row.get::<_, i32>(7)? != 0,
                     row.get::<_, i32>(8)? != 0,
-                    row.get::<_, Option<i64>>(9)?.map(|v| v as u64),
+                    row.get::<_, i32>(9)? != 0,
+                    row.get::<_, Option<i64>>(10)?.map(|v| v as u64),
                 ))
             })
             .optional()?;
@@ -323,6 +361,7 @@ impl LocalStore {
                 avatar_hex,
                 pinned,
                 muted,
+                archived,
                 disappearing_timer_secs,
             )) => {
                 let kind: ChatKind = serde_json::from_str(&kind_json)?;
@@ -336,6 +375,7 @@ impl LocalStore {
                     avatar_hex,
                     pinned,
                     muted,
+                    archived,
                     disappearing_timer_secs,
                 }))
             }
@@ -345,7 +385,7 @@ impl LocalStore {
 
     pub fn list_chats(&self) -> CoreResult<Vec<Chat>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, title, kind_json, unread_count, last_message_preview, last_message_at, avatar_hex, pinned, muted, disappearing_timer_secs
+            "SELECT id, title, kind_json, unread_count, last_message_preview, last_message_at, avatar_hex, pinned, muted, archived, disappearing_timer_secs
              FROM chats
              ORDER BY pinned DESC, COALESCE(last_message_at, 0) DESC, title ASC",
         )?;
@@ -360,7 +400,8 @@ impl LocalStore {
                 row.get::<_, String>(6)?,
                 row.get::<_, i32>(7)? != 0,
                 row.get::<_, i32>(8)? != 0,
-                row.get::<_, Option<i64>>(9)?.map(|v| v as u64),
+                row.get::<_, i32>(9)? != 0,
+                row.get::<_, Option<i64>>(10)?.map(|v| v as u64),
             ))
         })?;
 
@@ -376,6 +417,7 @@ impl LocalStore {
                 avatar_hex,
                 pinned,
                 muted,
+                archived,
                 disappearing_timer_secs,
             ) = row?;
             let kind: ChatKind = serde_json::from_str(&kind_json)?;
@@ -389,6 +431,7 @@ impl LocalStore {
                 avatar_hex,
                 pinned,
                 muted,
+                archived,
                 disappearing_timer_secs,
             });
         }
@@ -410,6 +453,28 @@ impl LocalStore {
         let changed = self.conn.execute(
             "UPDATE chats SET muted = ?1 WHERE id = ?2",
             params![i32::from(muted), chat_id],
+        )?;
+        if changed == 0 {
+            return Err(CoreError::ChatNotFound(chat_id.to_string()));
+        }
+        Ok(())
+    }
+
+    pub fn set_chat_archived(&self, chat_id: &str, archived: bool) -> CoreResult<()> {
+        let changed = self.conn.execute(
+            "UPDATE chats SET archived = ?1 WHERE id = ?2",
+            params![i32::from(archived), chat_id],
+        )?;
+        if changed == 0 {
+            return Err(CoreError::ChatNotFound(chat_id.to_string()));
+        }
+        Ok(())
+    }
+
+    pub fn mark_chat_unread(&self, chat_id: &str) -> CoreResult<()> {
+        let changed = self.conn.execute(
+            "UPDATE chats SET unread_count = MAX(unread_count, 1) WHERE id = ?1",
+            params![chat_id],
         )?;
         if changed == 0 {
             return Err(CoreError::ChatNotFound(chat_id.to_string()));
@@ -456,11 +521,23 @@ impl LocalStore {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
+        let link_preview: Option<LinkPreview> = if message.deleted {
+            None
+        } else {
+            message
+                .link_preview
+                .clone()
+                .or_else(|| extract_link_preview(&message.body))
+        };
+        let link_preview_json = link_preview
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
 
         self.conn.execute(
             "INSERT OR REPLACE INTO messages
-                (id, chat_id, sender_id, sender_name, timestamp_ms, body_kind, body_json, searchable_text, status, is_outgoing, reply_json, edited_at_ms, deleted, expires_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                (id, chat_id, sender_id, sender_name, timestamp_ms, body_kind, body_json, searchable_text, status, is_outgoing, reply_json, edited_at_ms, deleted, expires_at_ms, forwarded, link_preview_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 message.id,
                 message.chat_id,
@@ -476,6 +553,8 @@ impl LocalStore {
                 message.edited_at_ms,
                 i32::from(message.deleted),
                 message.expires_at_ms,
+                i32::from(message.forwarded),
+                link_preview_json,
             ],
         )?;
 
@@ -523,7 +602,7 @@ impl LocalStore {
 
     pub fn list_messages(&self, chat_id: &str) -> CoreResult<Vec<Message>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, chat_id, sender_id, sender_name, timestamp_ms, body_json, status, is_outgoing, reply_json, edited_at_ms, deleted, expires_at_ms
+            "SELECT id, chat_id, sender_id, sender_name, timestamp_ms, body_json, status, is_outgoing, reply_json, edited_at_ms, deleted, expires_at_ms, forwarded, link_preview_json
              FROM messages
              WHERE chat_id = ?1
              ORDER BY timestamp_ms ASC, id ASC",
@@ -542,6 +621,8 @@ impl LocalStore {
                 row.get::<_, Option<i64>>(9)?,
                 row.get::<_, i32>(10)? != 0,
                 row.get::<_, Option<i64>>(11)?,
+                row.get::<_, i32>(12)? != 0,
+                row.get::<_, Option<String>>(13)?,
             ))
         })?;
 
@@ -560,11 +641,17 @@ impl LocalStore {
                 edited_at_ms,
                 deleted,
                 expires_at_ms,
+                forwarded,
+                link_preview_json,
             ) = row?;
             let body: MessageBody = serde_json::from_str(&body_json)?;
             let reply_to = reply_json
                 .as_deref()
                 .map(serde_json::from_str::<ReplyQuote>)
+                .transpose()?;
+            let link_preview = link_preview_json
+                .as_deref()
+                .map(serde_json::from_str::<LinkPreview>)
                 .transpose()?;
             let reactions = self.list_reactions(&id)?;
             messages.push(Message {
@@ -581,6 +668,8 @@ impl LocalStore {
                 edited_at_ms,
                 deleted,
                 expires_at_ms,
+                forwarded,
+                link_preview,
             });
         }
         Ok(messages)
@@ -588,7 +677,7 @@ impl LocalStore {
 
     pub fn get_message(&self, message_id: &str) -> CoreResult<Option<Message>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, chat_id, sender_id, sender_name, timestamp_ms, body_json, status, is_outgoing, reply_json, edited_at_ms, deleted, expires_at_ms
+            "SELECT id, chat_id, sender_id, sender_name, timestamp_ms, body_json, status, is_outgoing, reply_json, edited_at_ms, deleted, expires_at_ms, forwarded, link_preview_json
              FROM messages WHERE id = ?1",
         )?;
         let row = stmt
@@ -606,6 +695,8 @@ impl LocalStore {
                     row.get::<_, Option<i64>>(9)?,
                     row.get::<_, i32>(10)? != 0,
                     row.get::<_, Option<i64>>(11)?,
+                    row.get::<_, i32>(12)? != 0,
+                    row.get::<_, Option<String>>(13)?,
                 ))
             })
             .optional()?;
@@ -624,11 +715,17 @@ impl LocalStore {
                 edited_at_ms,
                 deleted,
                 expires_at_ms,
+                forwarded,
+                link_preview_json,
             )) => {
                 let body: MessageBody = serde_json::from_str(&body_json)?;
                 let reply_to = reply_json
                     .as_deref()
                     .map(serde_json::from_str::<ReplyQuote>)
+                    .transpose()?;
+                let link_preview = link_preview_json
+                    .as_deref()
+                    .map(serde_json::from_str::<LinkPreview>)
                     .transpose()?;
                 let reactions = self.list_reactions(&id)?;
                 Ok(Some(Message {
@@ -645,6 +742,8 @@ impl LocalStore {
                     edited_at_ms,
                     deleted,
                     expires_at_ms,
+                    forwarded,
+                    link_preview,
                 }))
             }
             None => Ok(None),
@@ -664,6 +763,7 @@ impl LocalStore {
             return Err(CoreError::MessageNotFound(message_id.to_string()));
         }
         message.body = MessageBody::Text(new_text.to_string());
+        message.link_preview = extract_link_preview(&message.body);
         message.edited_at_ms = Some(edited_at_ms);
         self.insert_message(&message, false)
     }

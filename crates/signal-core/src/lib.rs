@@ -14,9 +14,9 @@ pub use emoji::{EmojiCatalog, EmojiCategory, EmojiEntry, QUICK_REACTIONS};
 pub use error::{CoreError, CoreResult};
 pub use media::{MediaLimits, MediaStore, generate_sample_png, validate_image_bytes};
 pub use models::{
-    Chat, ChatKind, Contact, DeliveryStatus, FileAttachment, ImageFormat, Message, MessageBody,
-    PictureAttachment, Reaction, ReplyQuote, SafetyNumber, SearchHit, StickerRef,
-    VoiceNoteAttachment,
+    Chat, ChatKind, Contact, DeliveryStatus, FileAttachment, ImageFormat, LinkPreview, Message,
+    MessageBody, PictureAttachment, Poll, PollOption, Reaction, ReplyQuote, SafetyNumber,
+    SearchHit, StickerRef, VoiceNoteAttachment, extract_link_preview, link_preview_from_text,
 };
 pub use service::{
     AttachmentCdnMetadata, IncomingEvent, LocalSignalService, PresageConfig, PresageServiceHook,

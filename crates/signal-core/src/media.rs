@@ -156,6 +156,8 @@ impl MediaStore {
             height,
             size_bytes: bytes.len() as u64,
             caption: clean_caption,
+            view_once: false,
+            viewed_at_ms: None,
         })
     }
 

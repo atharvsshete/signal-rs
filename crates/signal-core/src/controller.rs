@@ -10,8 +10,9 @@ use crate::emoji::{EmojiCatalog, EmojiCategory};
 use crate::error::{CoreError, CoreResult};
 use crate::media::{MediaStore, generate_sample_png};
 use crate::models::{
-    Chat, ChatKind, Contact, DeliveryStatus, Message, MessageBody, PictureAttachment, Reaction,
-    ReplyQuote, SafetyNumber, SearchHit, VoiceNoteAttachment,
+    Chat, ChatKind, Contact, DeliveryStatus, Message, MessageBody, PictureAttachment, Poll,
+    PollOption, Reaction, ReplyQuote, SafetyNumber, SearchHit, VoiceNoteAttachment,
+    extract_link_preview,
 };
 use crate::service::{IncomingEvent, LocalSignalService, SignalService};
 use crate::stickers::{StickerPack, StickerRegistry};
@@ -120,6 +121,7 @@ impl AppController {
             phone_number: Some("+1-555-0100".into()),
             avatar_hex: "#2C6BED".into(),
             is_self: true,
+            blocked: false,
         }
     }
 
@@ -146,6 +148,7 @@ impl AppController {
             ctrl.active_chat_id = existing_chats.first().map(|c| c.id.clone());
         }
         ctrl.restore_sync_state()?;
+        ctrl.restore_active_draft();
         Ok(ctrl)
     }
 
@@ -163,7 +166,16 @@ impl AppController {
             ctrl.active_chat_id = existing_chats.first().map(|c| c.id.clone());
         }
         ctrl.restore_sync_state()?;
+        ctrl.restore_active_draft();
         Ok(ctrl)
+    }
+
+    fn restore_active_draft(&mut self) {
+        if let Some(active_id) = self.active_chat_id.clone()
+            && let Some(draft) = self.draft_for_chat(&active_id)
+        {
+            self.composer_text = draft;
+        }
     }
 
     fn restore_sync_state(&mut self) -> CoreResult<()> {
@@ -208,6 +220,7 @@ impl AppController {
             phone_number: Some("+1-555-0142".into()),
             avatar_hex: "#2C6BED".into(),
             is_self: false,
+            blocked: false,
         };
         let bob = Contact {
             id: "contact-bob".into(),
@@ -215,6 +228,7 @@ impl AppController {
             phone_number: Some("+1-555-0199".into()),
             avatar_hex: "#7C3AED".into(),
             is_self: false,
+            blocked: false,
         };
         let maya = Contact {
             id: "contact-maya".into(),
@@ -222,6 +236,7 @@ impl AppController {
             phone_number: Some("+1-555-0177".into()),
             avatar_hex: "#0891B2".into(),
             is_self: false,
+            blocked: false,
         };
         for c in [&alice, &bob, &maya] {
             self.store.upsert_contact(c)?;
@@ -239,6 +254,8 @@ impl AppController {
             avatar_hex: "#2C6BED".into(),
             pinned: true,
             muted: false,
+            archived: false,
+
             disappearing_timer_secs: None,
         };
         let chat_rust_group = Chat {
@@ -258,6 +275,8 @@ impl AppController {
             avatar_hex: "#EA580C".into(),
             pinned: false,
             muted: false,
+            archived: false,
+
             disappearing_timer_secs: None,
         };
         let chat_bob = Chat {
@@ -272,6 +291,8 @@ impl AppController {
             avatar_hex: "#7C3AED".into(),
             pinned: false,
             muted: false,
+            archived: false,
+
             disappearing_timer_secs: None,
         };
 
@@ -307,6 +328,8 @@ impl AppController {
             edited_at_ms: None,
             deleted: false,
             expires_at_ms: None,
+            forwarded: false,
+            link_preview: None,
         };
         let m2 = Message {
             id: "demo-2".into(),
@@ -326,6 +349,8 @@ impl AppController {
             edited_at_ms: None,
             deleted: false,
             expires_at_ms: None,
+            forwarded: false,
+            link_preview: None,
         };
         let sticker = self
             .stickers
@@ -345,6 +370,8 @@ impl AppController {
             edited_at_ms: None,
             deleted: false,
             expires_at_ms: None,
+            forwarded: false,
+            link_preview: None,
         };
 
         // Group chat messages (with unread count)
@@ -368,6 +395,8 @@ impl AppController {
             edited_at_ms: None,
             deleted: false,
             expires_at_ms: None,
+            forwarded: false,
+            link_preview: None,
         };
         let g2 = Message {
             id: "demo-g2".into(),
@@ -383,6 +412,8 @@ impl AppController {
             edited_at_ms: None,
             deleted: false,
             expires_at_ms: None,
+            forwarded: false,
+            link_preview: None,
         };
 
         // Bob direct message
@@ -400,6 +431,8 @@ impl AppController {
             edited_at_ms: None,
             deleted: false,
             expires_at_ms: None,
+            forwarded: false,
+            link_preview: None,
         };
 
         self.store.insert_message(&m1, false)?;
@@ -420,6 +453,22 @@ impl AppController {
 
     pub fn chats(&self) -> CoreResult<Vec<Chat>> {
         self.store.list_chats()
+    }
+
+    pub fn active_chats(&self) -> CoreResult<Vec<Chat>> {
+        Ok(self
+            .chats()?
+            .into_iter()
+            .filter(|chat| !chat.archived)
+            .collect())
+    }
+
+    pub fn archived_chats(&self) -> CoreResult<Vec<Chat>> {
+        Ok(self
+            .chats()?
+            .into_iter()
+            .filter(|chat| chat.archived)
+            .collect())
     }
 
     pub fn active_chat(&self) -> CoreResult<Option<Chat>> {
@@ -444,6 +493,33 @@ impl AppController {
         Ok(())
     }
 
+    /// Ensures the pinned Note to Self chat exists, selects it, and returns it.
+    pub fn open_or_create_note_to_self(&mut self) -> CoreResult<Chat> {
+        const NOTE_ID: &str = "chat-note-to-self";
+        if self.store.get_chat(NOTE_ID)?.is_none() {
+            let chat = Chat {
+                id: NOTE_ID.to_string(),
+                title: "Note to Self".into(),
+                kind: ChatKind::Direct {
+                    peer_id: self.self_contact.id.clone(),
+                },
+                unread_count: 0,
+                last_message_preview: None,
+                last_message_at: None,
+                avatar_hex: "#2C6BED".into(),
+                pinned: true,
+                muted: false,
+                archived: false,
+                disappearing_timer_secs: None,
+            };
+            self.store.upsert_chat(&chat)?;
+        }
+        self.select_chat(NOTE_ID)?;
+        self.store
+            .get_chat(NOTE_ID)?
+            .ok_or_else(|| CoreError::ChatNotFound(NOTE_ID.to_string()))
+    }
+
     /// Creates a persisted 1:1 chat (plus its peer contact) and selects it.
     pub fn create_direct_chat(
         &mut self,
@@ -457,6 +533,7 @@ impl AppController {
             phone_number: phone,
             avatar_hex: ChatColorPreset::SignalBlue.hex().to_string(),
             is_self: false,
+            blocked: false,
         };
         self.store.upsert_contact(&contact)?;
         let chat = Chat {
@@ -471,6 +548,8 @@ impl AppController {
             avatar_hex: contact.avatar_hex.clone(),
             pinned: false,
             muted: false,
+            archived: false,
+
             disappearing_timer_secs: None,
         };
         self.store.upsert_chat(&chat)?;
@@ -494,6 +573,7 @@ impl AppController {
                 phone_number: None,
                 avatar_hex: ChatColorPreset::Plum.hex().to_string(),
                 is_self: false,
+                blocked: false,
             };
             self.store.upsert_contact(&contact)?;
             member_ids.push(contact.id);
@@ -508,6 +588,8 @@ impl AppController {
             avatar_hex: "#EA580C".into(),
             pinned: false,
             muted: false,
+            archived: false,
+
             disappearing_timer_secs: None,
         };
         self.store.upsert_chat(&chat)?;
@@ -536,6 +618,56 @@ impl AppController {
         let muted = !chat.muted;
         self.store.set_chat_muted(chat_id, muted)?;
         Ok(muted)
+    }
+
+    /// Toggles a chat's archived flag, returning the new state.
+    pub fn toggle_archive_chat(&mut self, chat_id: &str) -> CoreResult<bool> {
+        let chat = self
+            .store
+            .get_chat(chat_id)?
+            .ok_or_else(|| CoreError::ChatNotFound(chat_id.to_string()))?;
+        let archived = !chat.archived;
+        self.store.set_chat_archived(chat_id, archived)?;
+        Ok(archived)
+    }
+
+    /// Marks a chat as unread, ensuring its unread count is at least 1.
+    pub fn mark_chat_unread(&mut self, chat_id: &str) -> CoreResult<()> {
+        self.store.mark_chat_unread(chat_id)
+    }
+
+    /// Returns whether a contact is blocked.
+    pub fn is_contact_blocked(&self, contact_id: &str) -> bool {
+        self.store
+            .get_contact(contact_id)
+            .ok()
+            .flatten()
+            .map(|contact| contact.blocked)
+            .unwrap_or(false)
+    }
+
+    /// Toggles a contact's blocked flag, returning the new state.
+    pub fn toggle_block_contact(&mut self, contact_id: &str) -> CoreResult<bool> {
+        let mut contact = self
+            .store
+            .get_contact(contact_id)?
+            .ok_or_else(|| CoreError::Service(format!("contact not found: {contact_id}")))?;
+        contact.blocked = !contact.blocked;
+        self.store.upsert_contact(&contact)?;
+        Ok(contact.blocked)
+    }
+
+    fn ensure_send_allowed(&self, chat_id: &str) -> CoreResult<()> {
+        let chat = self
+            .store
+            .get_chat(chat_id)?
+            .ok_or_else(|| CoreError::ChatNotFound(chat_id.to_string()))?;
+        if let ChatKind::Direct { peer_id } = &chat.kind
+            && self.is_contact_blocked(peer_id)
+        {
+            return Err(CoreError::Service("contact is blocked".into()));
+        }
+        Ok(())
     }
 
     /// Returns the deterministic 60-digit safety number for a chat, including
@@ -616,10 +748,33 @@ impl AppController {
         if self.store.get_chat(chat_id)?.is_none() {
             return Err(CoreError::ChatNotFound(chat_id.to_string()));
         }
+        if let Some(previous_id) = self.active_chat_id.clone() {
+            if previous_id != chat_id {
+                let previous_key = format!("draft:{previous_id}");
+                if self.composer_text.trim().is_empty() {
+                    self.store.delete_sync_meta(&previous_key)?;
+                } else {
+                    self.store
+                        .set_sync_meta(&previous_key, &self.composer_text)?;
+                }
+                self.composer_text = self.draft_for_chat(chat_id).unwrap_or_default();
+            }
+        } else {
+            self.composer_text = self.draft_for_chat(chat_id).unwrap_or_default();
+        }
         self.active_chat_id = Some(chat_id.to_string());
         self.store.mark_chat_read(chat_id)?;
         self.active_picker = ActivePicker::None;
         Ok(())
+    }
+
+    /// Returns the saved draft text for a chat, if any.
+    pub fn draft_for_chat(&self, chat_id: &str) -> Option<String> {
+        self.store
+            .get_sync_meta(&format!("draft:{chat_id}"))
+            .ok()
+            .flatten()
+            .filter(|draft| !draft.is_empty())
     }
 
     pub fn set_composer_text(&mut self, text: impl Into<String>) {
@@ -670,9 +825,49 @@ impl AppController {
         self.attach_picture_bytes(&bytes, filename, caption)
     }
 
+    /// Validates, stores, and attaches a view-once picture.
+    pub fn attach_view_once_picture_bytes(
+        &mut self,
+        bytes: &[u8],
+        filename: impl Into<String>,
+    ) -> CoreResult<PictureAttachment> {
+        let mut pic = self.media.store_picture(bytes, filename, None)?;
+        pic.view_once = true;
+        pic.viewed_at_ms = None;
+        self.pending_picture = Some(pic.clone());
+        self.status_banner = Some(format!(
+            "Attached view-once photo {} ({}×{}, {} bytes)",
+            pic.filename, pic.width, pic.height, pic.size_bytes
+        ));
+        Ok(pic)
+    }
+
     pub fn clear_pending_picture(&mut self) {
         self.pending_picture = None;
         self.status_banner = None;
+    }
+
+    /// Opens a view-once attachment exactly once; subsequent calls return `None`.
+    pub fn open_view_once_media(&mut self, message_id: &str) -> CoreResult<Option<Vec<u8>>> {
+        let mut msg = self
+            .store
+            .get_message(message_id)?
+            .ok_or_else(|| CoreError::MessageNotFound(message_id.to_string()))?;
+        let MessageBody::Picture(pic) = msg.body.clone() else {
+            return Ok(None);
+        };
+        if pic.view_once && pic.viewed_at_ms.is_some() {
+            return Ok(None);
+        }
+        let bytes = self.media.read_bytes(&pic.hash, pic.format)?;
+        if pic.view_once {
+            let now = self.now_ms();
+            if let MessageBody::Picture(pic_mut) = &mut msg.body {
+                pic_mut.viewed_at_ms = Some(now);
+            }
+            self.store.insert_message(&msg, false)?;
+        }
+        Ok(Some(bytes))
     }
 
     pub fn set_reply_target(&mut self, message_id: &str) -> CoreResult<()> {
@@ -759,6 +954,7 @@ impl AppController {
             .active_chat_id
             .clone()
             .ok_or_else(|| CoreError::ChatNotFound("no active chat selected".into()))?;
+        self.ensure_send_allowed(&chat_id)?;
         let ts = self.now_ms();
         let mut msg = self.service.send_message(
             &chat_id,
@@ -767,6 +963,9 @@ impl AppController {
             body,
             ts,
         )?;
+        if msg.link_preview.is_none() {
+            msg.link_preview = extract_link_preview(&msg.body);
+        }
         msg.reply_to = self.reply_target.clone();
         if let Some(chat) = self.store.get_chat(&chat_id)?
             && let Some(secs) = chat.disappearing_timer_secs
@@ -784,6 +983,7 @@ impl AppController {
         let Some(chat_id) = self.active_chat_id.clone() else {
             return Ok(None);
         };
+        self.ensure_send_allowed(&chat_id)?;
 
         let ts = self.now_ms();
         let text = self.composer_text.trim().to_string();
@@ -806,6 +1006,9 @@ impl AppController {
             body,
             ts,
         )?;
+        if msg.link_preview.is_none() {
+            msg.link_preview = extract_link_preview(&msg.body);
+        }
         msg.reply_to = self.reply_target.clone();
         if let Some(chat) = self.store.get_chat(&chat_id)?
             && let Some(secs) = chat.disappearing_timer_secs
@@ -813,6 +1016,7 @@ impl AppController {
             msg.expires_at_ms = Some(ts.saturating_add(secs as i64 * 1000));
         }
         self.store.insert_message(&msg, false)?;
+        self.store.delete_sync_meta(&format!("draft:{chat_id}"))?;
         self.composer_text.clear();
         self.reply_target = None;
         self.status_banner = None;
@@ -825,6 +1029,7 @@ impl AppController {
             .active_chat_id
             .clone()
             .ok_or_else(|| CoreError::ChatNotFound("no active chat selected".into()))?;
+        self.ensure_send_allowed(&chat_id)?;
 
         let sticker_ref = self.stickers.find_sticker(pack_id, sticker_id)?.to_ref();
         let ts = self.now_ms();
@@ -845,6 +1050,258 @@ impl AppController {
         self.reply_target = None;
         self.active_picker = ActivePicker::None;
         Ok(msg)
+    }
+
+    /// Forwards a message body into another chat, rejecting deleted or view-once media.
+    pub fn forward_message(
+        &mut self,
+        message_id: &str,
+        target_chat_id: &str,
+    ) -> CoreResult<Message> {
+        let source = self
+            .store
+            .get_message(message_id)?
+            .ok_or_else(|| CoreError::MessageNotFound(message_id.to_string()))?;
+        if source.deleted {
+            return Err(CoreError::Service(
+                "cannot forward a deleted message".into(),
+            ));
+        }
+        if let MessageBody::Picture(pic) = &source.body
+            && pic.view_once
+        {
+            return Err(CoreError::Service("cannot forward view-once media".into()));
+        }
+        if self.store.get_chat(target_chat_id)?.is_none() {
+            return Err(CoreError::ChatNotFound(target_chat_id.to_string()));
+        }
+        self.ensure_send_allowed(target_chat_id)?;
+        let body = source.body.clone();
+        let ts = self.now_ms();
+        let mut msg = self.service.send_message(
+            target_chat_id,
+            &self.self_contact.id,
+            &self.self_contact.name,
+            body,
+            ts,
+        )?;
+        msg.forwarded = true;
+        msg.reply_to = None;
+        if msg.link_preview.is_none() {
+            msg.link_preview = extract_link_preview(&msg.body);
+        }
+        if let Some(chat) = self.store.get_chat(target_chat_id)?
+            && let Some(secs) = chat.disappearing_timer_secs
+        {
+            msg.expires_at_ms = Some(ts.saturating_add(secs as i64 * 1000));
+        }
+        self.store.insert_message(&msg, false)?;
+        Ok(msg)
+    }
+
+    /// Sends an in-chat poll to the active chat.
+    pub fn send_poll(
+        &mut self,
+        question: impl Into<String>,
+        options: Vec<String>,
+        allow_multiple: bool,
+    ) -> CoreResult<Message> {
+        let chat_id = self
+            .active_chat_id
+            .clone()
+            .ok_or_else(|| CoreError::ChatNotFound("no active chat selected".into()))?;
+        self.ensure_send_allowed(&chat_id)?;
+        if options.is_empty() {
+            return Err(CoreError::Service(
+                "poll requires at least one option".into(),
+            ));
+        }
+        let poll = Poll {
+            question: question.into(),
+            options: options
+                .into_iter()
+                .map(|text| PollOption {
+                    text,
+                    voter_ids: Vec::new(),
+                })
+                .collect(),
+            allow_multiple,
+            closed: false,
+        };
+        let ts = self.now_ms();
+        let mut msg = self.service.send_message(
+            &chat_id,
+            &self.self_contact.id,
+            &self.self_contact.name,
+            MessageBody::Poll(poll),
+            ts,
+        )?;
+        msg.reply_to = self.reply_target.clone();
+        if let Some(chat) = self.store.get_chat(&chat_id)?
+            && let Some(secs) = chat.disappearing_timer_secs
+        {
+            msg.expires_at_ms = Some(ts.saturating_add(secs as i64 * 1000));
+        }
+        self.store.insert_message(&msg, false)?;
+        self.reply_target = None;
+        Ok(msg)
+    }
+
+    /// Casts the local user's vote in a poll and returns the updated message.
+    pub fn vote_poll(&mut self, message_id: &str, option_index: usize) -> CoreResult<Message> {
+        let mut msg = self
+            .store
+            .get_message(message_id)?
+            .ok_or_else(|| CoreError::MessageNotFound(message_id.to_string()))?;
+        let self_id = self.self_contact.id.clone();
+        let MessageBody::Poll(poll) = &mut msg.body else {
+            return Err(CoreError::Service("message is not a poll".into()));
+        };
+        if poll.closed {
+            return Err(CoreError::Service("poll is closed".into()));
+        }
+        if option_index >= poll.options.len() {
+            return Err(CoreError::Service("invalid poll option".into()));
+        }
+        if poll.allow_multiple {
+            let voters = &mut poll.options[option_index].voter_ids;
+            if let Some(pos) = voters.iter().position(|id| id == &self_id) {
+                voters.remove(pos);
+            } else {
+                voters.push(self_id);
+            }
+        } else {
+            for option in &mut poll.options {
+                option.voter_ids.retain(|id| id != &self_id);
+            }
+            poll.options[option_index].voter_ids.push(self_id);
+        }
+        self.store.insert_message(&msg, false)?;
+        Ok(msg)
+    }
+
+    /// Closes a poll so no further votes can be cast.
+    pub fn close_poll(&mut self, message_id: &str) -> CoreResult<Message> {
+        let mut msg = self
+            .store
+            .get_message(message_id)?
+            .ok_or_else(|| CoreError::MessageNotFound(message_id.to_string()))?;
+        let MessageBody::Poll(poll) = &mut msg.body else {
+            return Err(CoreError::Service("message is not a poll".into()));
+        };
+        poll.closed = true;
+        self.store.insert_message(&msg, false)?;
+        Ok(msg)
+    }
+
+    /// Pins a message in a chat, persisted under `pinned_msg:<chat_id>`.
+    pub fn pin_message_in_chat(&mut self, chat_id: &str, message_id: &str) -> CoreResult<()> {
+        if self.store.get_chat(chat_id)?.is_none() {
+            return Err(CoreError::ChatNotFound(chat_id.to_string()));
+        }
+        let msg = self
+            .store
+            .get_message(message_id)?
+            .ok_or_else(|| CoreError::MessageNotFound(message_id.to_string()))?;
+        if msg.chat_id != chat_id {
+            return Err(CoreError::Service("message does not belong to chat".into()));
+        }
+        self.store
+            .set_sync_meta(&format!("pinned_msg:{chat_id}"), message_id)
+    }
+
+    /// Clears the pinned message for a chat.
+    pub fn unpin_message_in_chat(&mut self, chat_id: &str) -> CoreResult<()> {
+        if self.store.get_chat(chat_id)?.is_none() {
+            return Err(CoreError::ChatNotFound(chat_id.to_string()));
+        }
+        self.store
+            .delete_sync_meta(&format!("pinned_msg:{chat_id}"))
+    }
+
+    /// Returns the pinned message for a chat, if any.
+    pub fn pinned_message(&self, chat_id: &str) -> CoreResult<Option<Message>> {
+        if self.store.get_chat(chat_id)?.is_none() {
+            return Err(CoreError::ChatNotFound(chat_id.to_string()));
+        }
+        let Some(message_id) = self.store.get_sync_meta(&format!("pinned_msg:{chat_id}"))? else {
+            return Ok(None);
+        };
+        let message = self.store.get_message(&message_id)?;
+        Ok(message.filter(|msg| msg.chat_id == chat_id))
+    }
+
+    fn load_group_chat(&self, chat_id: &str) -> CoreResult<Chat> {
+        let chat = self
+            .store
+            .get_chat(chat_id)?
+            .ok_or_else(|| CoreError::ChatNotFound(chat_id.to_string()))?;
+        if !chat.is_group() {
+            return Err(CoreError::Service("chat is not a group".into()));
+        }
+        Ok(chat)
+    }
+
+    /// Renames a group chat and persists the updated title.
+    pub fn rename_group(
+        &mut self,
+        chat_id: &str,
+        new_title: impl Into<String>,
+    ) -> CoreResult<Chat> {
+        let new_title = new_title.into();
+        if new_title.trim().is_empty() {
+            return Err(CoreError::Service("group title cannot be empty".into()));
+        }
+        let mut chat = self.load_group_chat(chat_id)?;
+        chat.title = new_title;
+        self.store.upsert_chat(&chat)?;
+        Ok(chat)
+    }
+
+    /// Adds a new member contact to a group chat and persists membership.
+    pub fn add_group_member(
+        &mut self,
+        chat_id: &str,
+        member_name: impl Into<String>,
+    ) -> CoreResult<Chat> {
+        let mut chat = self.load_group_chat(chat_id)?;
+        let contact = Contact {
+            id: format!("contact-{}", Uuid::new_v4().simple()),
+            name: member_name.into(),
+            phone_number: None,
+            avatar_hex: ChatColorPreset::Plum.hex().to_string(),
+            is_self: false,
+            blocked: false,
+        };
+        self.store.upsert_contact(&contact)?;
+        if let ChatKind::Group { member_ids } = &mut chat.kind
+            && !member_ids.contains(&contact.id)
+        {
+            member_ids.push(contact.id);
+        }
+        self.store.upsert_chat(&chat)?;
+        Ok(chat)
+    }
+
+    /// Removes a member from a group chat and persists membership.
+    pub fn remove_group_member(&mut self, chat_id: &str, member_id: &str) -> CoreResult<Chat> {
+        let mut chat = self.load_group_chat(chat_id)?;
+        if let ChatKind::Group { member_ids } = &mut chat.kind {
+            member_ids.retain(|id| id != member_id);
+        }
+        self.store.upsert_chat(&chat)?;
+        Ok(chat)
+    }
+
+    /// Removes the local user from a group chat and persists membership.
+    pub fn leave_group(&mut self, chat_id: &str) -> CoreResult<Chat> {
+        let mut chat = self.load_group_chat(chat_id)?;
+        let self_id = self.self_contact.id.clone();
+        if let ChatKind::Group { member_ids } = &mut chat.kind {
+            member_ids.retain(|id| id != &self_id);
+        }
+        self.store.upsert_chat(&chat)?;
+        Ok(chat)
     }
 
     pub fn toggle_reaction(&mut self, message_id: &str, emoji: &str) -> CoreResult<bool> {
@@ -873,7 +1330,10 @@ impl AppController {
 
     pub fn receive_incoming_event(&mut self, event: IncomingEvent) -> CoreResult<()> {
         match event {
-            IncomingEvent::MessageReceived(msg) => {
+            IncomingEvent::MessageReceived(mut msg) => {
+                if msg.link_preview.is_none() {
+                    msg.link_preview = extract_link_preview(&msg.body);
+                }
                 let is_active = self.active_chat_id.as_deref() == Some(msg.chat_id.as_str());
                 self.store.insert_message(&msg, !is_active)?;
             }
@@ -1019,7 +1479,11 @@ impl AppController {
         };
 
         for contact in &delta.contacts {
-            self.store.upsert_contact(contact)?;
+            let mut contact = contact.clone();
+            if let Some(existing) = self.store.get_contact(&contact.id)? {
+                contact.blocked = existing.blocked;
+            }
+            self.store.upsert_contact(&contact)?;
             report.contacts_synced += 1;
         }
 
@@ -1027,6 +1491,7 @@ impl AppController {
             let mut chat = incoming_chat.clone();
             if let Some(existing) = self.store.get_chat(&chat.id)? {
                 chat.unread_count = existing.unread_count;
+                chat.archived = existing.archived;
             }
             self.store.upsert_chat(&chat)?;
             report.chats_synced += 1;
@@ -1055,6 +1520,9 @@ impl AppController {
                 if self.store.get_message(&msg.id)?.is_none() {
                     let is_active = self.active_chat_id.as_deref() == Some(msg.chat_id.as_str());
                     let mut msg = msg;
+                    if msg.link_preview.is_none() {
+                        msg.link_preview = extract_link_preview(&msg.body);
+                    }
                     if let Some(chat) = self.store.get_chat(&msg.chat_id)? {
                         if let Some(secs) = chat.disappearing_timer_secs {
                             msg.expires_at_ms =

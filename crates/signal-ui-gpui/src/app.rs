@@ -1226,6 +1226,30 @@ impl SignalGpuiApp {
                 voice_card = voice_card.child(bars);
                 bubble = bubble.child(voice_card);
             }
+            MessageBody::Poll(poll) => {
+                let title = if poll.closed {
+                    format!("📊 {} (closed)", poll.question)
+                } else {
+                    format!("📊 {}", poll.question)
+                };
+                let mut poll_card = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_2()
+                    .rounded_md()
+                    .bg(theme.surface_2)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .child(div().text_sm().text_color(theme.text_primary).child(title));
+                for option in &poll.options {
+                    poll_card =
+                        poll_card.child(div().text_xs().text_color(theme.text_secondary).child(
+                            format!("{} ({} votes)", option.text, option.voter_ids.len()),
+                        ));
+                }
+                bubble = bubble.child(poll_card);
+            }
         }
 
         let timestamp = DateTime::<Utc>::from_timestamp_millis(msg.timestamp_ms)
@@ -2184,6 +2208,8 @@ mod tests {
             height: 480,
             size_bytes: 123,
             caption: Some("Test caption".to_string()),
+            view_once: false,
+            viewed_at_ms: None,
         };
         app.open_lightbox(pic.clone());
         assert_eq!(app.lightbox_picture, Some(pic));
