@@ -379,9 +379,7 @@ async fn worker_loop(
                                         aci: aci.clone(),
                                         phone,
                                     });
-                                    if let Some(delta) = export_contacts_and_groups(&mgr, &mut cursor).await {
-                                        let _ = event_tx.send(PresageEvent::Delta(delta));
-                                    }
+                                    let _ = mgr.sync_from_storage_service().await;
                                     drain_pending_queue(
                                         &mut mgr,
                                         &aci,
@@ -390,6 +388,11 @@ async fn worker_loop(
                                         &event_tx,
                                     )
                                     .await;
+                                    if let Some(delta) =
+                                        export_contacts_and_groups(&mgr, &aci, &mut cursor).await
+                                    {
+                                        let _ = event_tx.send(PresageEvent::Delta(delta));
+                                    }
                                     manager = Some(mgr);
                                 }
                                 Err(_) => {
@@ -457,9 +460,7 @@ async fn worker_loop(
                                     aci: aci.clone(),
                                     phone,
                                 });
-                                if let Some(delta) = export_contacts_and_groups(&mgr, &mut cursor).await {
-                                    let _ = event_tx.send(PresageEvent::Delta(delta));
-                                }
+                                let _ = mgr.sync_from_storage_service().await;
                                 drain_pending_queue(
                                     &mut mgr,
                                     &aci,
@@ -468,6 +469,11 @@ async fn worker_loop(
                                     &event_tx,
                                 )
                                 .await;
+                                if let Some(delta) =
+                                    export_contacts_and_groups(&mgr, &aci, &mut cursor).await
+                                {
+                                    let _ = event_tx.send(PresageEvent::Delta(delta));
+                                }
                                 manager = Some(mgr);
                             }
                             Err(err) => {
@@ -480,9 +486,7 @@ async fn worker_loop(
                     PresageCommand::RefreshContactsAndGroups => {
                         if let Some(mgr) = manager.as_mut() {
                             let aci = mgr.registration_data().service_ids.aci.to_string();
-                            if let Some(delta) = export_contacts_and_groups(mgr, &mut cursor).await {
-                                let _ = event_tx.send(PresageEvent::Delta(delta));
-                            }
+                            let _ = mgr.sync_from_storage_service().await;
                             drain_pending_queue(
                                 mgr,
                                 &aci,
@@ -491,6 +495,11 @@ async fn worker_loop(
                                 &event_tx,
                             )
                             .await;
+                            if let Some(delta) =
+                                export_contacts_and_groups(mgr, &aci, &mut cursor).await
+                            {
+                                let _ = event_tx.send(PresageEvent::Delta(delta));
+                            }
                         }
                     }
                     PresageCommand::SendText { chat_id, text } => {
@@ -618,16 +627,20 @@ async fn worker_loop(
 
 async fn export_contacts_and_groups(
     manager: &Manager<SqliteStore, Registered>,
+    self_aci: &str,
     cursor: &mut u64,
 ) -> Option<SyncDelta> {
     let mut delta = SyncDelta {
         next_cursor: *cursor,
         ..Default::default()
     };
+    let mut threads: Vec<Thread> = Vec::new();
 
     if let Ok(contacts_iter) = manager.store().contacts().await {
         for contact in contacts_iter.flatten() {
-            let sid = ServiceId::Aci(contact.uuid.into()).service_id_string();
+            let service_id = ServiceId::Aci(contact.uuid.into());
+            let sid = service_id.service_id_string();
+            threads.push(Thread::Contact(service_id));
             let display_name = if !contact.name.trim().is_empty() {
                 contact.name.clone()
             } else if let Some(phone) = &contact.phone_number {
@@ -664,6 +677,7 @@ async fn export_contacts_and_groups(
 
     if let Ok(groups_iter) = manager.store().groups().await {
         for (master_key, group) in groups_iter.flatten() {
+            threads.push(Thread::Group(master_key));
             let title = if group.title.trim().is_empty() {
                 "Signal Group".into()
             } else {
@@ -690,7 +704,17 @@ async fn export_contacts_and_groups(
         }
     }
 
-    if delta.contacts.is_empty() && delta.chats.is_empty() {
+    for thread in threads {
+        if let Ok(msgs_iter) = manager.store().messages(&thread, ..).await {
+            for content in msgs_iter.flatten() {
+                for ev in content_to_incoming_events(&content, self_aci) {
+                    delta.events.push(ev);
+                }
+            }
+        }
+    }
+
+    if delta.contacts.is_empty() && delta.chats.is_empty() && delta.events.is_empty() {
         return None;
     }
     *cursor += 1;
