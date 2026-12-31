@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=signal-rs
+Comment=Fast native AMOLED Signal Desktop client
+Exec=signal-ui-gpui
+Icon=signal-rs
+Categories=Network;InstantMessaging;Chat;
+StartupWMClass=signal-rs
+Terminal=false
