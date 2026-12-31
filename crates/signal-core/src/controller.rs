@@ -636,6 +636,56 @@ impl AppController {
         self.store.mark_chat_unread(chat_id)
     }
 
+    /// Returns whether a chat is currently marked as a message request.
+    pub fn is_message_request(&self, chat_id: &str) -> CoreResult<bool> {
+        if self.store.get_chat(chat_id)?.is_none() {
+            return Err(CoreError::ChatNotFound(chat_id.to_string()));
+        }
+        Ok(self
+            .store
+            .get_sync_meta(&format!("msg_request:{chat_id}"))?
+            .as_deref()
+            == Some("true"))
+    }
+
+    /// Marks a chat as a message request in persisted `sync_state` metadata.
+    pub fn mark_message_request(&mut self, chat_id: &str) -> CoreResult<()> {
+        if self.store.get_chat(chat_id)?.is_none() {
+            return Err(CoreError::ChatNotFound(chat_id.to_string()));
+        }
+        self.store
+            .set_sync_meta(&format!("msg_request:{chat_id}"), "true")
+    }
+
+    /// Accepts a message request by clearing its persisted request flag.
+    pub fn accept_message_request(&mut self, chat_id: &str) -> CoreResult<()> {
+        if self.store.get_chat(chat_id)?.is_none() {
+            return Err(CoreError::ChatNotFound(chat_id.to_string()));
+        }
+        self.store
+            .delete_sync_meta(&format!("msg_request:{chat_id}"))
+    }
+
+    /// Declines a message request by clearing its flag, archiving the chat,
+    /// and blocking the peer if it is a direct chat.
+    pub fn decline_message_request(&mut self, chat_id: &str) -> CoreResult<()> {
+        let chat = self
+            .store
+            .get_chat(chat_id)?
+            .ok_or_else(|| CoreError::ChatNotFound(chat_id.to_string()))?;
+        self.store
+            .delete_sync_meta(&format!("msg_request:{chat_id}"))?;
+        self.store.set_chat_archived(chat_id, true)?;
+        if let ChatKind::Direct { peer_id } = &chat.kind
+            && peer_id != &self.self_contact.id
+            && let Some(mut contact) = self.store.get_contact(peer_id)?
+        {
+            contact.blocked = true;
+            self.store.upsert_contact(&contact)?;
+        }
+        Ok(())
+    }
+
     /// Returns whether a contact is blocked.
     pub fn is_contact_blocked(&self, contact_id: &str) -> bool {
         self.store

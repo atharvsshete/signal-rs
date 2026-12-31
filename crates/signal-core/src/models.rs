@@ -232,6 +232,79 @@ impl MessageBody {
     }
 }
 
+fn trim_url_trailing_punctuation(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim_end_matches(['.', ',', '!', '?', ';', ':', ']', '}']);
+        if trimmed.len() != s.len() {
+            s = trimmed;
+            continue;
+        }
+        if let Some(without_paren) = s.strip_suffix(')') {
+            let open = s.matches('(').count();
+            let close = s.matches(')').count();
+            if close > open {
+                s = without_paren;
+                continue;
+            }
+        }
+        break;
+    }
+    s
+}
+
+/// Extracts all `http://` and `https://` URLs from text, stripping trailing
+/// punctuation (`.,!?;:)`) while preserving balanced parentheses.
+pub fn extract_urls(text: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut cursor = 0;
+
+    while cursor < text.len() {
+        let slice = &text[cursor..];
+        let https = slice.find("https://").map(|i| (i, "https://".len()));
+        let http = slice.find("http://").map(|i| (i, "http://".len()));
+        let Some((rel_start, scheme_len)) = (match (https, http) {
+            (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }) else {
+            break;
+        };
+
+        let start = cursor + rel_start;
+        if let Some(prev) = text[..start].chars().next_back()
+            && prev.is_ascii_alphanumeric()
+        {
+            cursor = start + scheme_len;
+            continue;
+        }
+
+        let rest = &text[start..];
+        let end = rest
+            .char_indices()
+            .find(|(_, ch)| ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\''))
+            .map(|(idx, _)| idx)
+            .unwrap_or(rest.len());
+        let raw = trim_url_trailing_punctuation(&rest[..end]);
+        cursor = start + end.max(scheme_len);
+
+        let Some(after_scheme) = raw
+            .strip_prefix("https://")
+            .or_else(|| raw.strip_prefix("http://"))
+        else {
+            continue;
+        };
+        let host_end = after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
+        if !after_scheme[..host_end].is_empty() {
+            urls.push(raw.to_string());
+        }
+    }
+
+    urls
+}
+
 /// Deterministically extracts a link preview from the first URL in a text message.
 pub fn extract_link_preview(body: &MessageBody) -> Option<LinkPreview> {
     let MessageBody::Text(text) = body else {

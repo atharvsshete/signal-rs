@@ -3,6 +3,29 @@ use serde::{Deserialize, Serialize};
 use crate::error::{CoreError, CoreResult};
 use crate::models::StickerRef;
 
+/// Parses a Signal sticker pack URL of the form
+/// `https://signal.art/addstickers/#pack_id=<hex>&pack_key=<hex>`.
+/// Returns `Some((pack_id, pack_key))` when both values are non-empty hex strings.
+pub fn parse_signal_sticker_pack_url(url: &str) -> Option<(String, String)> {
+    let fragment = url
+        .trim()
+        .strip_prefix("https://signal.art/addstickers/#")?;
+    let mut pack_id: Option<&str> = None;
+    let mut pack_key: Option<&str> = None;
+
+    for pair in fragment.split('&') {
+        let (key, value) = pair.split_once('=')?;
+        let is_valid_hex = !value.is_empty() && value.chars().all(|ch| ch.is_ascii_hexdigit());
+        match key {
+            "pack_id" if pack_id.is_none() && is_valid_hex => pack_id = Some(value),
+            "pack_key" if pack_key.is_none() && is_valid_hex => pack_key = Some(value),
+            _ => return None,
+        }
+    }
+
+    Some((pack_id?.to_string(), pack_key?.to_string()))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sticker {
     pub id: String,

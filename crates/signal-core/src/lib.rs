@@ -16,13 +16,14 @@ pub use media::{MediaLimits, MediaStore, generate_sample_png, validate_image_byt
 pub use models::{
     Chat, ChatKind, Contact, DeliveryStatus, FileAttachment, ImageFormat, LinkPreview, Message,
     MessageBody, PictureAttachment, Poll, PollOption, Reaction, ReplyQuote, SafetyNumber,
-    SearchHit, StickerRef, VoiceNoteAttachment, extract_link_preview, link_preview_from_text,
+    SearchHit, StickerRef, VoiceNoteAttachment, extract_link_preview, extract_urls,
+    link_preview_from_text,
 };
 pub use service::{
     AttachmentCdnMetadata, IncomingEvent, LocalSignalService, PresageConfig, PresageServiceHook,
     SignalService,
 };
-pub use stickers::{Sticker, StickerPack, StickerRegistry};
+pub use stickers::{Sticker, StickerPack, StickerRegistry, parse_signal_sticker_pack_url};
 pub use storage::{AppPaths, LocalStore, load_or_create_db_key};
 pub use sync::{
     LinkState, SyncDelta, SyncReport, SyncStatus, provisioning_uri, render_qr_ascii,
