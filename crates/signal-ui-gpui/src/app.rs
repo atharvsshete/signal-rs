@@ -4,8 +4,8 @@ use std::path::Path;
 use chrono::{DateTime, Local, Utc};
 use gpui::{Context, FocusHandle, KeyDownEvent, SharedString, Window, div, img, prelude::*, px};
 use signal_core::{
-    ActivePicker, AppController, Chat, EmojiCategory, Message as CoreMessage, MessageBody,
-    QUICK_REACTIONS, Rgb, generate_sample_png,
+    ActivePicker, AppController, AppPaths, Chat, EmojiCategory, LinkState, Message as CoreMessage,
+    MessageBody, QUICK_REACTIONS, Rgb, SyncStatus, generate_sample_png,
 };
 use tempfile::TempDir;
 
@@ -13,10 +13,12 @@ use crate::theme::{GpuiAmoledTheme, to_gpui_color};
 
 pub struct SignalGpuiApp {
     pub controller: AppController,
-    _media_dir: TempDir,
+    _media_dir: Option<TempDir>,
     focus_handle: Option<FocusHandle>,
     search_focused: bool,
     unread_only: bool,
+    sync_panel_open: bool,
+    device_link_panel_open: bool,
 }
 
 impl SignalGpuiApp {
@@ -27,15 +29,252 @@ impl SignalGpuiApp {
         let focus_handle = cx.map(|c| c.focus_handle());
         Self {
             controller,
-            _media_dir: media_dir,
+            _media_dir: Some(media_dir),
             focus_handle,
             search_focused: false,
             unread_only: false,
+            sync_panel_open: false,
+            device_link_panel_open: false,
+        }
+    }
+
+    pub fn new_persistent(cx: Option<&mut Context<Self>>) -> Self {
+        let paths = AppPaths::default();
+        match AppController::open_persistent(paths.data_dir()) {
+            Ok(controller) => Self {
+                controller,
+                _media_dir: None,
+                focus_handle: cx.map(|c| c.focus_handle()),
+                search_focused: false,
+                unread_only: false,
+                sync_panel_open: false,
+                device_link_panel_open: false,
+            },
+            Err(err) => {
+                let mut app = Self::new_demo(cx);
+                app.controller.status_banner = Some(format!(
+                    "Persistent storage unavailable; using demo data: {err}"
+                ));
+                app
+            }
         }
     }
 
     pub fn amoled_theme(&self) -> GpuiAmoledTheme {
         GpuiAmoledTheme::from(&self.controller.palette)
+    }
+
+    pub fn sync_now(&mut self) {
+        match self.controller.sync_now() {
+            Ok(report) => {
+                self.controller.status_banner = Some(format!(
+                    "Sync complete: {} contacts, {} chats, {} messages, {} reactions, {} receipts (cursor {})",
+                    report.contacts_synced,
+                    report.chats_synced,
+                    report.messages_synced,
+                    report.reactions_synced,
+                    report.receipts_applied,
+                    report.new_cursor,
+                ));
+            }
+            Err(err) => self.controller.status_banner = Some(err.to_string()),
+        }
+    }
+
+    pub fn start_device_linking(&mut self) {
+        if let Err(err) = self.controller.start_device_linking("signal-rs (GPUI)") {
+            self.controller.status_banner = Some(err.to_string());
+        }
+    }
+
+    pub fn complete_local_device_link(&mut self, device_id: u32) {
+        if let Err(err) = self.controller.complete_local_device_link(device_id) {
+            self.controller.status_banner = Some(err.to_string());
+        } else {
+            self.controller.status_banner = Some(format!("Linked device #{device_id}"));
+        }
+    }
+
+    pub fn unlink_device(&mut self) {
+        if let Err(err) = self.controller.unlink_device() {
+            self.controller.status_banner = Some(err.to_string());
+        } else {
+            self.controller.status_banner = Some("Device unlinked".to_string());
+        }
+    }
+
+    fn toggle_device_link_panel(&mut self) {
+        self.device_link_panel_open = !self.device_link_panel_open;
+        if self.device_link_panel_open && matches!(self.controller.link_state, LinkState::Unlinked)
+        {
+            self.start_device_linking();
+        }
+    }
+
+    fn render_device_link_panel(
+        &self,
+        theme: GpuiAmoledTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut details = div().flex().flex_col().gap_2().flex_1();
+        match &self.controller.link_state {
+            LinkState::PendingQr {
+                provisioning_uri,
+                qr_matrix,
+                device_name,
+                ..
+            } => {
+                let mut qr = div()
+                    .flex()
+                    .flex_col()
+                    .gap_0()
+                    .p_2()
+                    .bg(gpui::rgb(0xffffff));
+                for row in qr_matrix {
+                    let mut qr_row = div().flex().gap_0();
+                    for &is_dark in row {
+                        qr_row = qr_row.child(div().w(px(4.0)).h(px(4.0)).bg(if is_dark {
+                            gpui::rgb(0x000000)
+                        } else {
+                            gpui::rgb(0xffffff)
+                        }));
+                    }
+                    qr = qr.child(qr_row);
+                }
+                details = details
+                    .child(
+                        div()
+                            .text_base()
+                            .text_color(theme.text_primary)
+                            .child(format!("Link {device_name}")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.text_secondary)
+                            .child("Scan this QR code from Signal's linked devices settings."),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .text_xs()
+                            .text_color(theme.accent_signal_blue)
+                            .child(provisioning_uri.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("complete-local-link")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(theme.accent_signal_blue)
+                                    .text_sm()
+                                    .text_color(theme.text_on_accent)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.complete_local_device_link(2);
+                                        cx.notify();
+                                    }))
+                                    .child("Complete Local Link"),
+                            )
+                            .child(self.render_unlink_button(theme, cx)),
+                    );
+
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .p_4()
+                    .bg(theme.surface_1)
+                    .border_b_1()
+                    .border_color(theme.border_subtle)
+                    .child(qr)
+                    .child(details)
+            }
+            LinkState::Linked {
+                device_id,
+                device_name,
+                linked_at_ms,
+            } => {
+                details = details
+                    .child(
+                        div()
+                            .text_base()
+                            .text_color(theme.text_primary)
+                            .child(format!("Linked device #{device_id}")),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.text_secondary)
+                            .child(device_name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.text_muted)
+                            .child(format!("Linked at {linked_at_ms}")),
+                    )
+                    .child(self.render_unlink_button(theme, cx));
+                div()
+                    .w_full()
+                    .flex()
+                    .p_4()
+                    .bg(theme.surface_1)
+                    .border_b_1()
+                    .border_color(theme.border_subtle)
+                    .child(details)
+            }
+            LinkState::Unlinked => div()
+                .w_full()
+                .flex()
+                .p_4()
+                .bg(theme.surface_1)
+                .border_b_1()
+                .border_color(theme.border_subtle)
+                .child(
+                    div()
+                        .id("start-device-link")
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(theme.accent_signal_blue)
+                        .text_sm()
+                        .text_color(theme.text_on_accent)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.start_device_linking();
+                            cx.notify();
+                        }))
+                        .child("Generate Link QR"),
+                ),
+        }
+    }
+
+    fn render_unlink_button(
+        &self,
+        theme: GpuiAmoledTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id("unlink-device")
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(theme.surface_3)
+            .text_sm()
+            .text_color(theme.danger)
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.unlink_device();
+                cx.notify();
+            }))
+            .child("Unlink")
     }
 
     pub fn select_chat(&mut self, chat_id: &str) {
@@ -159,6 +398,17 @@ impl SignalGpuiApp {
         let unread_total = self.controller.total_unread_count().unwrap_or(0);
         let chats = self.controller.chats().unwrap_or_default();
         let has_search = !self.controller.search_query.trim().is_empty();
+        let link_summary = match &self.controller.link_state {
+            LinkState::Unlinked => "Unlinked".to_string(),
+            LinkState::PendingQr { .. } => "Linking…".to_string(),
+            LinkState::Linked { device_id, .. } => format!("Linked #{device_id}"),
+        };
+        let sync_summary = match &self.controller.sync_status {
+            SyncStatus::Idle => "Not synced yet".to_string(),
+            SyncStatus::Syncing => "Syncing…".to_string(),
+            SyncStatus::Synced { cursor, .. } => format!("Synced • cursor {cursor}"),
+            SyncStatus::Error(error) => format!("Sync failed: {error}"),
+        };
 
         let search_placeholder: SharedString = if self.controller.search_query.is_empty() {
             "Search messages (FTS5)...".into()
@@ -296,6 +546,110 @@ impl SignalGpuiApp {
                                     }),
                             ),
                     ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_2()
+                    .rounded_md()
+                    .bg(theme.surface_2)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme.text_primary)
+                                    .child("Sync & Device Linking"),
+                            )
+                            .child(
+                                div()
+                                    .id("toggle-sync-panel")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(theme.surface_3)
+                                    .text_xs()
+                                    .text_color(theme.text_secondary)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.sync_panel_open = !this.sync_panel_open;
+                                        cx.notify();
+                                    }))
+                                    .child(if self.sync_panel_open {
+                                        "Hide"
+                                    } else {
+                                        "Manage"
+                                    }),
+                            ),
+                    )
+                    .child(if self.sync_panel_open {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.text_secondary)
+                                    .child(format!("Device: {link_summary}")),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.text_secondary)
+                                    .child(format!("Sync: {sync_summary}")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("sync-now")
+                                            .flex_1()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_md()
+                                            .bg(theme.accent_signal_blue)
+                                            .text_xs()
+                                            .text_color(theme.text_on_accent)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.sync_now();
+                                                cx.notify();
+                                            }))
+                                            .child("Sync"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("link-device")
+                                            .flex_1()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_md()
+                                            .bg(theme.surface_3)
+                                            .text_xs()
+                                            .text_color(theme.text_primary)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_device_link_panel();
+                                                cx.notify();
+                                            }))
+                                            .child(if self.device_link_panel_open {
+                                                "Close Link"
+                                            } else {
+                                                "Link Device"
+                                            }),
+                                    ),
+                            )
+                    } else {
+                        div()
+                    }),
             )
             .child(
                 div()
@@ -887,8 +1241,12 @@ impl Render for SignalGpuiApp {
             .flex()
             .flex_col()
             .bg(theme.canvas)
-            .child(header)
-            .child(feed);
+            .child(header);
+
+        if self.device_link_panel_open {
+            main_pane = main_pane.child(self.render_device_link_panel(theme, cx));
+        }
+        main_pane = main_pane.child(feed);
 
         if let Some(banner) = &self.controller.status_banner {
             let mut bar = div()
@@ -1158,6 +1516,49 @@ mod tests {
 
         assert!(app.controller.status_banner.is_some());
         assert!(app.controller.pending_picture.is_none());
+    }
+
+    #[test]
+    fn device_link_and_sync_actions_update_controller_and_status() {
+        let mut app = SignalGpuiApp::new_demo(None);
+
+        app.start_device_linking();
+        assert!(matches!(
+            &app.controller.link_state,
+            LinkState::PendingQr {
+                device_name,
+                qr_matrix,
+                provisioning_uri,
+                ..
+            } if device_name == "signal-rs (GPUI)"
+                && !qr_matrix.is_empty()
+                && provisioning_uri.starts_with("sgnl://linkdevice?")
+        ));
+
+        app.complete_local_device_link(2);
+        assert!(matches!(
+            app.controller.link_state,
+            LinkState::Linked { device_id: 2, .. }
+        ));
+
+        app.sync_now();
+        assert!(matches!(
+            app.controller.sync_status,
+            SyncStatus::Synced { .. }
+        ));
+        assert!(
+            app.controller
+                .status_banner
+                .as_deref()
+                .is_some_and(|banner| banner.starts_with("Sync complete:"))
+        );
+
+        app.unlink_device();
+        assert_eq!(app.controller.link_state, LinkState::Unlinked);
+        assert_eq!(
+            app.controller.status_banner.as_deref(),
+            Some("Device unlinked")
+        );
     }
 
     #[test]

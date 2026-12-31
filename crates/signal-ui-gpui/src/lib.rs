@@ -14,7 +14,7 @@ pub fn run() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            |_, cx| cx.new(|cx| SignalGpuiApp::new_demo(Some(cx))),
+            |_, cx| cx.new(|cx| SignalGpuiApp::new_persistent(Some(cx))),
         )
         .detach_and_log_err(cx);
         cx.activate(true);
