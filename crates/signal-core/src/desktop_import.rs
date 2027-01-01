@@ -491,3 +491,154 @@ fn load_messages(
 
     Ok(())
 }
+
+/// Decrypts an Electron `safeStorage` hex-encoded `encryptedKey` using
+/// Chromium's Linux `os_crypt` format (`v10` = `"peanuts"`, `v11` = OS keyring
+/// password; PBKDF2-HMAC-SHA1 1 iteration, salt `"saltysalt"`, AES-128-CBC with
+/// 16-byte ASCII space IV and PKCS#7 padding).
+pub fn decrypt_electron_safe_storage(
+    encrypted_hex: &str,
+    keyring_password: Option<&str>,
+) -> CoreResult<String> {
+    use aes::Aes128;
+    use aes::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
+    use pbkdf2::pbkdf2_hmac;
+    use sha1::Sha1;
+
+    let raw = hex::decode(encrypted_hex.trim())
+        .map_err(|e| CoreError::Storage(format!("invalid encryptedKey hex: {e}")))?;
+    if raw.len() <= 3 {
+        return Err(CoreError::Storage(
+            "encryptedKey payload is too short".into(),
+        ));
+    }
+    let password_bytes: &[u8] = match &raw[..3] {
+        b"v10" => b"peanuts",
+        b"v11" => keyring_password
+            .map(str::as_bytes)
+            .ok_or_else(|| CoreError::Storage("OS keyring password required for v11 key".into()))?,
+        prefix => {
+            return Err(CoreError::Storage(format!(
+                "unsupported Electron safeStorage prefix: {:?}",
+                String::from_utf8_lossy(prefix)
+            )));
+        }
+    };
+
+    let mut aes_key = [0u8; 16];
+    pbkdf2_hmac::<Sha1>(password_bytes, b"saltysalt", 1, &mut aes_key);
+    let iv = [0x20u8; 16];
+    let mut buf = raw[3..].to_vec();
+    let plaintext = cbc::Decryptor::<Aes128>::new(&aes_key.into(), &iv.into())
+        .decrypt_padded::<Pkcs7>(&mut buf)
+        .map_err(|_| {
+            CoreError::Storage(
+                "failed to decrypt Signal Desktop encryptedKey (wrong keyring password)".into(),
+            )
+        })?;
+    let key_str = std::str::from_utf8(plaintext)
+        .map_err(|e| CoreError::Storage(format!("decrypted key is not valid UTF-8: {e}")))?;
+    validate_sqlcipher_key_hex(key_str)
+}
+
+/// Automatically resolves the 64-hex SQLCipher key from a Signal Desktop config
+/// directory (`~/.config/Signal`), supporting plaintext `"key"`, `v10`
+/// safeStorage, and Linux Secret Service (`v11` via `secret-tool`).
+pub fn resolve_signal_desktop_key(signal_config_dir: &Path) -> CoreResult<String> {
+    if let Some(plain) = read_signal_desktop_plaintext_key(signal_config_dir)? {
+        return Ok(plain);
+    }
+    let config_path = signal_config_dir.join("config.json");
+    let raw = fs::read_to_string(&config_path)?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| CoreError::Storage(format!("invalid Signal Desktop config.json: {e}")))?;
+    let encrypted_hex = parsed
+        .get("encryptedKey")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            CoreError::Storage(
+                "Signal Desktop config.json has neither 'key' nor 'encryptedKey'".into(),
+            )
+        })?;
+
+    if encrypted_hex.starts_with("763130") {
+        // Hex for "v10"
+        return decrypt_electron_safe_storage(encrypted_hex, None);
+    }
+
+    let password = lookup_linux_keyring_password().ok_or_else(|| {
+        CoreError::Storage(
+            "Could not retrieve Signal Safe Storage password from OS keyring (secret-tool)".into(),
+        )
+    })?;
+    decrypt_electron_safe_storage(encrypted_hex, Some(&password))
+}
+
+fn lookup_linux_keyring_password() -> Option<String> {
+    let queries: &[&[&str]] = &[
+        &["lookup", "application", "Signal"],
+        &[
+            "lookup",
+            "xdg:schema",
+            "chrome_libsecret_os_crypt_password_v2",
+            "application",
+            "Signal",
+        ],
+        &["lookup", "application", "signal-desktop"],
+    ];
+    for args in queries {
+        if let Ok(out) = std::process::Command::new("secret-tool")
+            .args(*args)
+            .output()
+            && out.status.success()
+        {
+            let secret = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !secret.is_empty() {
+                return Some(secret);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod safe_storage_tests {
+    use super::*;
+    use aes::Aes128;
+    use aes::cipher::{BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
+    use pbkdf2::pbkdf2_hmac;
+    use sha1::Sha1;
+
+    fn encrypt_test_key(key_hex: &str, prefix: &[u8; 3], password: &[u8]) -> String {
+        let mut aes_key = [0u8; 16];
+        pbkdf2_hmac::<Sha1>(password, b"saltysalt", 1, &mut aes_key);
+        let iv = [0x20u8; 16];
+        let pt = key_hex.as_bytes();
+        let mut buf = vec![0u8; pt.len() + 16];
+        buf[..pt.len()].copy_from_slice(pt);
+        let ct = cbc::Encryptor::<Aes128>::new(&aes_key.into(), &iv.into())
+            .encrypt_padded::<Pkcs7>(&mut buf, pt.len())
+            .expect("encrypt");
+        let mut full = prefix.to_vec();
+        full.extend_from_slice(ct);
+        hex::encode(full)
+    }
+
+    #[test]
+    fn decrypts_v10_and_v11_electron_safe_storage_keys() {
+        let expected = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        let v10_hex = encrypt_test_key(expected, b"v10", b"peanuts");
+        assert_eq!(
+            decrypt_electron_safe_storage(&v10_hex, None).unwrap(),
+            expected
+        );
+
+        let v11_hex = encrypt_test_key(expected, b"v11", b"my-gnome-keyring-secret");
+        assert_eq!(
+            decrypt_electron_safe_storage(&v11_hex, Some("my-gnome-keyring-secret")).unwrap(),
+            expected
+        );
+        assert!(decrypt_electron_safe_storage(&v11_hex, Some("wrong-secret")).is_err());
+    }
+}

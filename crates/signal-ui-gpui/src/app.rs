@@ -13,7 +13,7 @@ use signal_core::{
     DeliveryStatus, EmojiCategory, LinkState, Message as CoreMessage, MessageBody,
     NotificationEvent, PictureAttachment, QUICK_REACTIONS, Rgb, SafetyNumber, SyncStatus,
     extract_urls, generate_sample_png, import_signal_desktop_db, load_or_create_db_key,
-    read_signal_desktop_plaintext_key,
+    resolve_signal_desktop_key,
 };
 use signal_presage::{PresageBridge, PresageEvent, parse_chat_target};
 use tempfile::TempDir;
@@ -399,18 +399,17 @@ impl SignalGpuiApp {
             ));
             return;
         }
-        let key_hex = custom_key_hex
+        let key_hex = match custom_key_hex
             .or_else(|| std::env::var("SIGNAL_DESKTOP_KEY").ok())
-            .or_else(|| {
-                read_signal_desktop_plaintext_key(&signal_dir)
-                    .ok()
-                    .flatten()
-            });
-        let Some(key_hex) = key_hex else {
-            self.controller.status_banner = Some(
-                "Signal Desktop uses OS keyring (safeStorage). Pass your 64-hex SQLCipher key via SIGNAL_DESKTOP_KEY or `signal-rs --import-desktop <key>`".into(),
-            );
-            return;
+            .ok_or(())
+            .or_else(|()| resolve_signal_desktop_key(&signal_dir))
+        {
+            Ok(key) => key,
+            Err(err) => {
+                self.controller.status_banner =
+                    Some(format!("Desktop key resolution failed: {err}"));
+                return;
+            }
         };
         match import_signal_desktop_db(&db_path, &key_hex, &mut self.controller) {
             Ok(report) => {

@@ -20,5 +20,10 @@ directories.workspace = true
 qrcode.workspace = true
 emojis = "0.9"
 tempfile.workspace = true
+hex.workspace = true
+aes = "0.9"
+cbc = { version = "0.2", features = ["block-padding"] }
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
+sha1 = "0.11"
 
 [dev-dependencies]

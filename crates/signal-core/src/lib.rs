@@ -12,7 +12,8 @@ pub mod theme;
 
 pub use controller::{ActivePicker, AppController, NotificationEvent};
 pub use desktop_import::{
-    DesktopImportReport, import_signal_desktop_db, read_signal_desktop_plaintext_key,
+    DesktopImportReport, decrypt_electron_safe_storage, import_signal_desktop_db,
+    read_signal_desktop_plaintext_key, resolve_signal_desktop_key,
 };
 pub use emoji::{EmojiCatalog, EmojiCategory, EmojiEntry, QUICK_REACTIONS};
 pub use error::{CoreError, CoreResult};
